@@ -301,7 +301,7 @@ sample_filtered = sample_df.copy()
 if selected_discom != "All":
     sample_filtered = sample_filtered[sample_filtered["discom"] == selected_discom]
 
-            )
+            
             st.plotly_chart(style_chart(fig), use_container_width=True)
 
         st.markdown("### Division Risk Ranking")
