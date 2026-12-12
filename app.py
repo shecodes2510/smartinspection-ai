@@ -94,21 +94,55 @@ if page == "Home":
     st.write("")
     st.subheader("Select Your Electricity Distribution Company")
 
+  
     col1, col2 = st.columns(2)
 
     with col1:
-        st.info("🔵 TPCODL")
-        st.caption("Central Odisha")
+        st.markdown("""
+        <div style="background:linear-gradient(135deg,#e8f1ff,#ffffff);
+        padding:25px;border-radius:15px;border-left:6px solid #2474d2;
+        margin-bottom:20px;box-shadow:0 4px 12px #00000012;">
+            <div style="font-size:38px;">⚡</div>
+            <h2 style="color:#174a91;margin:5px 0;">TPCODL</h2>
+            <p style="color:#2474d2;font-weight:bold;">CENTRAL ODISHA</p>
+            <p style="color:#526174;">Central electricity distribution network</p>
+        </div>
+        """, unsafe_allow_html=True)
 
-        st.info("🟢 TPNODL")
-        st.caption("North Odisha")
+        st.markdown("""
+        <div style="background:linear-gradient(135deg,#e4f8ee,#ffffff);
+        padding:25px;border-radius:15px;border-left:6px solid #21965b;
+        margin-bottom:20px;box-shadow:0 4px 12px #00000012;">
+            <div style="font-size:38px;">🔌</div>
+            <h2 style="color:#176c43;margin:5px 0;">TPNODL</h2>
+            <p style="color:#21965b;font-weight:bold;">NORTH ODISHA</p>
+            <p style="color:#526174;">Northern electricity distribution network</p>
+        </div>
+        """, unsafe_allow_html=True)
 
     with col2:
-        st.info("🟠 TPWODL")
-        st.caption("Western Odisha")
+        st.markdown("""
+        <div style="background:linear-gradient(135deg,#fff1df,#ffffff);
+        padding:25px;border-radius:15px;border-left:6px solid #e58b25;
+        margin-bottom:20px;box-shadow:0 4px 12px #00000012;">
+            <div style="font-size:38px;">🏭</div>
+            <h2 style="color:#a85b13;margin:5px 0;">TPWODL</h2>
+            <p style="color:#e58b25;font-weight:bold;">WESTERN ODISHA</p>
+            <p style="color:#526174;">Western electricity distribution network</p>
+        </div>
+        """, unsafe_allow_html=True)
 
-        st.info("🔴 TPSODL")
-        st.caption("Southern Odisha")
+        st.markdown("""
+        <div style="background:linear-gradient(135deg,#ffe9e9,#ffffff);
+        padding:25px;border-radius:15px;border-left:6px solid #d94b4b;
+        margin-bottom:20px;box-shadow:0 4px 12px #00000012;">
+            <div style="font-size:38px;">🌐</div>
+            <h2 style="color:#a52e2e;margin:5px 0;">TPSODL</h2>
+            <p style="color:#d94b4b;font-weight:bold;">SOUTHERN ODISHA</p>
+            <p style="color:#526174;">Southern electricity distribution network</p>
+        </div>
+        """, unsafe_allow_html=True)
+
 
     st.divider()
 
