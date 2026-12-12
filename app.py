@@ -45,9 +45,8 @@ st.markdown(
     "### Intelligent Electricity Loss Detection System"
 )
 st.markdown(
-    "**Government of Odisha | Energy Department**"
+    "**Odisha Electricity Distribution | Hackathon Prototype**"
 )
-
 st.divider()
 
 # Navigation
@@ -67,19 +66,64 @@ page = st.sidebar.radio(
 )
 
 if page == "Home":
-    st.title("Welcome to SmartInspection AI")
-    st.subheader("Monitor • Analyse • Act")
 
-    st.write(
-        "An intelligent platform for electricity "
-        "distribution anomaly detection and AT&C "
-        "loss reduction across Odisha."
-    )
+    st.markdown("""
+    <div style="
+        background: linear-gradient(120deg, #103675, #1876b9);
+        padding: 45px 35px;
+        border-radius: 15px;
+        color: white;
+        text-align: center;
+    ">
+        <h1 style="color:white; font-size:38px;">
+            SMARTINSPECTION AI
+        </h1>
+        <h3 style="color:white;">
+            Intelligent Electricity Loss Detection System
+        </h3>
+        <p style="font-size:17px;">
+            Monitor • Analyse • Act
+        </p>
+        <p>
+            Smart electricity distribution monitoring
+            and inspection prioritisation for Odisha.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
 
-    st.info(
-        "Select a section from the sidebar to explore "
-        "the platform."
-    )
+    st.write("")
+    st.subheader("Select Your Electricity Distribution Company")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.info("🔵 TPCODL")
+        st.caption("Central Odisha")
+
+        st.info("🟢 TPNODL")
+        st.caption("North Odisha")
+
+    with col2:
+        st.info("🟠 TPWODL")
+        st.caption("Western Odisha")
+
+        st.info("🔴 TPSODL")
+        st.caption("Southern Odisha")
+
+    st.divider()
+
+    st.subheader("Platform Capabilities")
+
+    a, b, c = st.columns(3)
+
+    a.markdown("📊 **Smart Analytics**")
+    a.caption("Monitor electricity distribution data.")
+
+    b.markdown("🔍 **Anomaly Detection**")
+    b.caption("Identify unusual electricity patterns.")
+
+    c.markdown("📋 **Inspection Reports**")
+    c.caption("Prioritise areas for verification.")
 
 elif page == "Dashboard":
     st.title("Smart Monitoring Dashboard")
