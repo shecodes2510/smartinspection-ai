@@ -1,5 +1,13 @@
 
 import streamlit as st
+import pandas as pd
+
+DATA_PATH = "data/odisha_division_lt_2024-25.csv"
+
+@st.cache_data
+def load_data():
+    df = pd.read_csv(DATA_PATH)
+    return df
 
 st.set_page_config(
     page_title="SmartInspection AI | Odisha",
