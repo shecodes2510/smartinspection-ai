@@ -17,6 +17,8 @@ def load_data():
     return df
     
 df = load_data()
+if "selected_discom" not in st.session_state:
+    st.session_state.selected_discom = None
 
 # Website styling
 st.markdown("""
