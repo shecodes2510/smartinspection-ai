@@ -66,30 +66,10 @@ page = st.sidebar.radio(
 )
 
 if page == "Home":
-
-    st.markdown("""
-    <div style="
-        background: linear-gradient(120deg, #103675, #1876b9);
-        padding: 45px 35px;
-        border-radius: 15px;
-        color: white;
-        text-align: center;
-    ">
-        <h1 style="color:white; font-size:38px;">
-            SMARTINSPECTION AI
-        </h1>
-        <h3 style="color:white;">
-            Intelligent Electricity Loss Detection System
-        </h3>
-        <p style="font-size:17px;">
-            Monitor • Analyse • Act
-        </p>
-        <p>
-            Smart electricity distribution monitoring
-            and inspection prioritisation for Odisha.
-        </p>
-    </div>
-    """, unsafe_allow_html=True)
+    st.image(
+        "assets/smartinspection_banner.png",
+        use_container_width=True
+    )
 
     st.write("")
     st.subheader("Select Your Electricity Distribution Company")
