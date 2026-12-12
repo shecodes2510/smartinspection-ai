@@ -18,9 +18,6 @@ def load_data():
     
 df = load_data()
 
-st.write("Dataset Preview")
-st.dataframe(df.head())
-
 # Website styling
 st.markdown("""
 <style>
