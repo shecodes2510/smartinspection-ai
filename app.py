@@ -64,7 +64,6 @@ if "active_discom" not in st.session_state:
 if "latest_batch_id" not in st.session_state:
     st.session_state.latest_batch_id = None
 
-# Stores the fingerprint of the file that was successfully analysed.
 if "latest_batch_file_signature" not in st.session_state:
     st.session_state.latest_batch_file_signature = None
 
@@ -131,7 +130,6 @@ def initialise_database():
         )
     """)
 
-    # Migration for databases created by earlier app versions.
     for table, column, definition in [
         ("uploaded_records", "batch_id", "TEXT"),
         ("uploaded_records", "uploaded_at", "TEXT"),
@@ -170,7 +168,6 @@ def prepare_data(data):
         for c in data.columns
     ]
 
-    # Allow district column as an alternative to division.
     if "division" not in data.columns and "district" in data.columns:
         data = data.rename(columns={"district": "division"})
 
@@ -218,6 +215,10 @@ def prepare_data(data):
     return data
 
 
+# =====================================================
+# 5. INSPECTION RISK CALCULATION
+# =====================================================
+
 def calculate_risk(row):
 
     score = 0
@@ -225,32 +226,31 @@ def calculate_risk(row):
     loss = row.get("atc_loss_pct")
     lt_loss = row.get("lt_loss_pct")
     collection = row.get("collection_eff_pct")
-    sold = row.get("lt_sold_mu")
-    supplied = row.get("lt_input_mu_est")
 
+    # AT&C Loss
     if pd.notna(loss):
 
         if loss >= 40:
             score += 50
+
         elif loss >= 30:
             score += 35
+
         elif loss >= 20:
             score += 20
+
         elif loss >= 10:
             score += 10
 
+    # LT Loss
     if pd.notna(lt_loss) and lt_loss > 20:
         score += 15
 
+    # Collection Efficiency
     if pd.notna(collection) and collection < 80:
         score += 20
 
-    if (
-        pd.notna(supplied)
-        and pd.notna(sold)
-        and sold > supplied
-    ):
-        score += 15
+    # Data-quality issues are NOT added to inspection risk.
 
     return min(score, 100)
 
@@ -266,6 +266,56 @@ def get_risk_level(score):
     return "Low"
 
 
+# =====================================================
+# 6. DATA QUALITY CHECKING
+# =====================================================
+
+def check_quality(row):
+
+    flags = []
+
+    supplied = row.get("lt_input_mu_est")
+    sold = row.get("lt_sold_mu")
+    collection = row.get("collection_eff_pct")
+
+    if pd.isna(supplied):
+        flags.append("Missing input data")
+
+    if pd.isna(sold):
+        flags.append("Missing sold data")
+
+    if (
+        pd.notna(supplied)
+        and pd.notna(sold)
+        and sold > supplied
+    ):
+        flags.append("Sold exceeds input - verify")
+
+    if (
+        pd.notna(collection)
+        and collection > 100
+    ):
+        flags.append(
+            "Collection efficiency above 100% - verify"
+        )
+
+    existing_flag = str(
+        row.get("data_check", "")
+    ).strip()
+
+    if existing_flag:
+        flags.append(existing_flag)
+
+    if flags:
+        return " | ".join(dict.fromkeys(flags))
+
+    return "No basic check flagged"
+
+
+# =====================================================
+# 7. ADD ANALYSIS COLUMNS
+# =====================================================
+
 def add_analysis_columns(data):
 
     data = data.copy()
@@ -278,6 +328,7 @@ def add_analysis_columns(data):
 
         return data
 
+    # Inspection risk calculation
     data["risk_score"] = data.apply(
         calculate_risk,
         axis=1
@@ -287,28 +338,7 @@ def add_analysis_columns(data):
         get_risk_level
     )
 
-    def check_quality(row):
-
-        if pd.isna(row["lt_input_mu_est"]):
-            return "Missing input data"
-
-        if pd.isna(row["lt_sold_mu"]):
-            return "Missing sold data"
-
-        if row["lt_sold_mu"] > row["lt_input_mu_est"]:
-            return "Sold exceeds input - verify"
-
-        if (
-            pd.notna(row["collection_eff_pct"])
-            and row["collection_eff_pct"] > 100
-        ):
-            return "Collection efficiency above 100% - verify"
-
-        if row["data_check"].strip():
-            return row["data_check"]
-
-        return "No basic check flagged"
-
+    # Independent data quality checking
     data["data_quality_flag"] = data.apply(
         check_quality,
         axis=1
@@ -318,14 +348,13 @@ def add_analysis_columns(data):
 
 
 # =====================================================
-# 5. LOAD DATA
+# 8. LOAD DATA
 # =====================================================
 
 def load_dashboard_data():
 
     frames = []
 
-    # Sample data is retained for demonstration pages only.
     if os.path.exists(DATA_PATH):
 
         try:
@@ -335,7 +364,6 @@ def load_dashboard_data():
         except Exception:
             pass
 
-    # Uploaded records can also be used for dashboard analysis.
     conn = get_connection()
 
     try:
@@ -415,7 +443,7 @@ df = load_dashboard_data()
 
 
 # =====================================================
-# 6. DARK PREMIUM DESIGN
+# 9. DARK PREMIUM DESIGN
 # =====================================================
 
 st.markdown("""
@@ -643,7 +671,7 @@ hr {
 
 
 # =====================================================
-# 7. TOP NAVIGATION
+# 10. TOP NAVIGATION
 # =====================================================
 
 st.markdown("""
@@ -692,7 +720,7 @@ st.markdown("---")
 
 
 # =====================================================
-# 8. DISCOM FILTER
+# 11. DISCOM FILTER
 # =====================================================
 
 filter_col, status_col = st.columns([3, 2])
@@ -740,7 +768,7 @@ page = st.session_state.active_page
 
 
 # =====================================================
-# 9. HOME PAGE
+# 12. HOME PAGE
 # =====================================================
 
 if page == "Home":
@@ -845,7 +873,7 @@ if page == "Home":
 
 
 # =====================================================
-# 10. DASHBOARD
+# 13. DASHBOARD
 # =====================================================
 
 elif page == "Dashboard":
@@ -991,7 +1019,7 @@ elif page == "Dashboard":
 
 
 # =====================================================
-# 11. AREA ANALYSIS
+# 14. AREA ANALYSIS
 # =====================================================
 
 elif page == "Area Analysis":
@@ -1092,7 +1120,7 @@ elif page == "Area Analysis":
 
 
 # =====================================================
-# 12. UPLOAD DATA
+# 15. UPLOAD DATA
 # =====================================================
 
 elif page == "Upload Data":
@@ -1118,34 +1146,32 @@ elif page == "Upload Data":
         key="officer_csv_upload"
     )
 
-    # This variable is set only when a file is currently selected.
     current_file_signature = None
 
     if uploaded_file is not None:
 
         try:
-            # Read the file bytes safely.
+
             file_bytes = uploaded_file.getvalue()
 
-            # Create a unique fingerprint from the actual file contents.
             current_file_signature = hashlib.sha256(
                 file_bytes
             ).hexdigest()
 
-            # Robust CSV reading with encoding fallback.
             try:
+
                 raw_upload_df = pd.read_csv(
                     io.BytesIO(file_bytes),
                     encoding="utf-8-sig"
                 )
 
             except UnicodeDecodeError:
+
                 raw_upload_df = pd.read_csv(
                     io.BytesIO(file_bytes),
                     encoding="cp1252"
                 )
 
-            # Preserve original column names before prepare_data().
             original_columns = [
                 str(c).strip().lower()
                 for c in raw_upload_df.columns
@@ -1157,7 +1183,6 @@ elif page == "Upload Data":
             ):
                 original_columns.append("division")
 
-            # Prepare the data.
             upload_df = prepare_data(raw_upload_df)
 
             missing = [
@@ -1293,7 +1318,6 @@ elif page == "Upload Data":
 
                             conn.commit()
 
-                            # Save both the batch ID and the file fingerprint.
                             st.session_state.latest_batch_id = batch_id
 
                             st.session_state.latest_batch_file_signature = (
@@ -1321,9 +1345,7 @@ elif page == "Upload Data":
                 f"Could not process the CSV file: {error}"
             )
 
-    # -------------------------------------------------
-    # SHOW PRIORITY ONLY FOR THE CURRENTLY ANALYSED FILE
-    # -------------------------------------------------
+    # Show priority only for the currently analysed file.
 
     latest_id = st.session_state.latest_batch_id
 
@@ -1331,9 +1353,6 @@ elif page == "Upload Data":
         st.session_state.latest_batch_file_signature
     )
 
-    # Both conditions must match:
-    # 1. A file is currently selected.
-    # 2. That exact file was successfully analysed.
     show_latest_priority = (
         uploaded_file is not None
         and current_file_signature is not None
@@ -1420,7 +1439,7 @@ elif page == "Upload Data":
 
 
 # =====================================================
-# 13. INSPECTION REPORTS
+# 16. INSPECTION REPORTS
 # =====================================================
 
 elif page == "Inspection Reports":
@@ -1674,7 +1693,7 @@ elif page == "Inspection Reports":
 
 
 # =====================================================
-# 14. ABOUT
+# 17. ABOUT
 # =====================================================
 
 elif page == "About":
@@ -1722,7 +1741,7 @@ elif page == "About":
 
 
 # =====================================================
-# 15. FOOTER
+# 18. FOOTER
 # =====================================================
 
 st.markdown("""
