@@ -5,6 +5,8 @@ import plotly.express as px
 import sqlite3
 import os
 import uuid
+import io
+import hashlib
 from datetime import datetime
 
 # =====================================================
@@ -61,6 +63,10 @@ if "active_discom" not in st.session_state:
 
 if "latest_batch_id" not in st.session_state:
     st.session_state.latest_batch_id = None
+
+# Stores the fingerprint of the file that was successfully analysed.
+if "latest_batch_file_signature" not in st.session_state:
+    st.session_state.latest_batch_file_signature = None
 
 
 def go_to_page(page):
@@ -125,7 +131,7 @@ def initialise_database():
         )
     """)
 
-    # Migration for databases created by the earlier app version.
+    # Migration for databases created by earlier app versions.
     for table, column, definition in [
         ("uploaded_records", "batch_id", "TEXT"),
         ("uploaded_records", "uploaded_at", "TEXT"),
@@ -1112,35 +1118,50 @@ elif page == "Upload Data":
         key="officer_csv_upload"
     )
 
+    # This variable is set only when a file is currently selected.
+    current_file_signature = None
+
     if uploaded_file is not None:
 
         try:
+            # Read the file bytes safely.
+            file_bytes = uploaded_file.getvalue()
 
-            upload_df = pd.read_csv(uploaded_file)
+            # Create a unique fingerprint from the actual file contents.
+            current_file_signature = hashlib.sha256(
+                file_bytes
+            ).hexdigest()
 
-            upload_df = prepare_data(upload_df)
+            # Robust CSV reading with encoding fallback.
+            try:
+                raw_upload_df = pd.read_csv(
+                    io.BytesIO(file_bytes),
+                    encoding="utf-8-sig"
+                )
 
-            missing = [
-                col
-                for col in REQUIRED_COLUMNS
-                if col not in upload_df.columns
-            ]
+            except UnicodeDecodeError:
+                raw_upload_df = pd.read_csv(
+                    io.BytesIO(file_bytes),
+                    encoding="cp1252"
+                )
 
-            # prepare_data adds missing columns, so check original headers too.
+            # Preserve original column names before prepare_data().
             original_columns = [
                 str(c).strip().lower()
-                for c in pd.read_csv(
-                    uploaded_file,
-                    nrows=0
-                ).columns
+                for c in raw_upload_df.columns
             ]
 
-            if "district" in original_columns and "division" not in original_columns:
+            if (
+                "district" in original_columns
+                and "division" not in original_columns
+            ):
                 original_columns.append("division")
 
+            # Prepare the data.
+            upload_df = prepare_data(raw_upload_df)
+
             missing = [
-                col
-                for col in REQUIRED_COLUMNS
+                col for col in REQUIRED_COLUMNS
                 if col not in original_columns
             ]
 
@@ -1200,7 +1221,7 @@ elif page == "Upload Data":
                         | upload_df["division"].astype(str).str.strip().eq("Unknown")
                     )
 
-                    if len(invalid_discoms) > 0:
+                    if not invalid_discoms.empty:
 
                         st.error(
                             "Invalid DISCOM names. Use TPCODL, "
@@ -1221,7 +1242,7 @@ elif page == "Upload Data":
                             "Please correct your CSV."
                         )
 
-                    elif len(upload_df) == 0:
+                    elif upload_df.empty:
 
                         st.error("No records found.")
 
@@ -1272,7 +1293,12 @@ elif page == "Upload Data":
 
                             conn.commit()
 
+                            # Save both the batch ID and the file fingerprint.
                             st.session_state.latest_batch_id = batch_id
+
+                            st.session_state.latest_batch_file_signature = (
+                                current_file_signature
+                            )
 
                             st.success(
                                 f"Successfully analysed {len(upload_df)} records!"
@@ -1281,6 +1307,7 @@ elif page == "Upload Data":
                         except Exception as error:
 
                             conn.rollback()
+
                             st.error(
                                 f"Could not save the uploaded data: {error}"
                             )
@@ -1294,10 +1321,27 @@ elif page == "Upload Data":
                 f"Could not process the CSV file: {error}"
             )
 
-    # Show priority from the latest successful upload.
+    # -------------------------------------------------
+    # SHOW PRIORITY ONLY FOR THE CURRENTLY ANALYSED FILE
+    # -------------------------------------------------
+
     latest_id = st.session_state.latest_batch_id
 
-    if latest_id:
+    latest_signature = (
+        st.session_state.latest_batch_file_signature
+    )
+
+    # Both conditions must match:
+    # 1. A file is currently selected.
+    # 2. That exact file was successfully analysed.
+    show_latest_priority = (
+        uploaded_file is not None
+        and current_file_signature is not None
+        and latest_id is not None
+        and latest_signature == current_file_signature
+    )
+
+    if show_latest_priority:
 
         latest_records = get_batch_records(latest_id)
 
@@ -1308,8 +1352,8 @@ elif page == "Upload Data":
             st.markdown("## 🎯 Possible Inspection Priority")
 
             st.success(
-                "Analysis completed. The following priority list "
-                "was generated from the officer's uploaded data."
+                "Analysis completed. This priority list comes "
+                "from the currently selected and analysed officer upload."
             )
 
             latest_records = latest_records.sort_values(
@@ -1356,7 +1400,7 @@ elif page == "Upload Data":
 
             st.info(
                 "These are preliminary inspection priorities based on "
-                "the uploaded indicators. They are not proof of electricity theft."
+                "uploaded indicators. They are not proof of electricity theft."
             )
 
             st.download_button(
@@ -1365,6 +1409,14 @@ elif page == "Upload Data":
                 file_name="possible_inspection_priority.csv",
                 mime="text/csv"
             )
+
+    elif uploaded_file is not None:
+
+        st.info(
+            "This file has not been analysed yet. "
+            "Click 'Analyse Data & Generate Priority' to generate "
+            "its inspection priority. Previous upload results are hidden."
+        )
 
 
 # =====================================================
