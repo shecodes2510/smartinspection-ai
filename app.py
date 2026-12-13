@@ -8,6 +8,8 @@ import uuid
 import io
 import hashlib
 from datetime import datetime
+from sklearn.ensemble import IsolationForest
+from sklearn.impute import SimpleImputer
 
 # =====================================================
 # 1. CONFIGURATION
@@ -31,18 +33,17 @@ DISCOMS = {
 }
 
 REQUIRED_COLUMNS = [
-    "financial_year",
-    "discom",
-    "division",
-    "lt_consumers",
-    "lt_input_mu_est",
-    "lt_sold_mu",
-    "lt_loss_pct",
-    "collection_eff_pct",
-    "atc_loss_pct"
+    "financial_year", "discom", "division",
+    "lt_consumers", "lt_input_mu_est", "lt_sold_mu",
+    "lt_loss_pct", "collection_eff_pct", "atc_loss_pct"
 ]
 
 NUMERIC_COLUMNS = [
+    "lt_consumers", "lt_input_mu_est", "lt_sold_mu",
+    "lt_loss_pct", "collection_eff_pct", "atc_loss_pct"
+]
+
+ML_FEATURES = [
     "lt_consumers",
     "lt_input_mu_est",
     "lt_sold_mu",
@@ -86,7 +87,6 @@ def get_connection():
 
 
 def initialise_database():
-
     conn = get_connection()
 
     conn.execute("""
@@ -135,7 +135,6 @@ def initialise_database():
         ("uploaded_records", "uploaded_at", "TEXT"),
         ("inspections", "batch_id", "TEXT")
     ]:
-
         existing = [
             row[1]
             for row in conn.execute(
@@ -160,7 +159,6 @@ initialise_database()
 # =====================================================
 
 def prepare_data(data):
-
     data = data.copy()
 
     data.columns = [
@@ -179,90 +177,63 @@ def prepare_data(data):
         data["data_check"] = ""
 
     for col in NUMERIC_COLUMNS:
-        data[col] = pd.to_numeric(
-            data[col],
-            errors="coerce"
-        )
+        data[col] = pd.to_numeric(data[col], errors="coerce")
 
     data["discom"] = (
-        data["discom"]
-        .fillna("")
-        .astype(str)
-        .str.strip()
-        .str.upper()
+        data["discom"].fillna("").astype(str).str.strip().str.upper()
     )
 
     data["division"] = (
-        data["division"]
-        .fillna("Unknown")
-        .astype(str)
-        .str.strip()
+        data["division"].fillna("Unknown").astype(str).str.strip()
     )
 
     data["financial_year"] = (
         data["financial_year"]
-        .fillna("Not specified")
-        .astype(str)
-        .str.strip()
+        .fillna("Not specified").astype(str).str.strip()
     )
 
     data["data_check"] = (
-        data["data_check"]
-        .fillna("")
-        .astype(str)
+        data["data_check"].fillna("").astype(str)
     )
 
     return data
 
 
 # =====================================================
-# 5. INSPECTION RISK CALCULATION
+# 5. RULE-BASED INSPECTION RISK
 # =====================================================
 
 def calculate_risk(row):
-
     score = 0
 
     loss = row.get("atc_loss_pct")
     lt_loss = row.get("lt_loss_pct")
     collection = row.get("collection_eff_pct")
 
-    # AT&C Loss
     if pd.notna(loss):
-
         if loss >= 40:
             score += 50
-
         elif loss >= 30:
             score += 35
-
         elif loss >= 20:
             score += 20
-
         elif loss >= 10:
             score += 10
 
-    # LT Loss
     if pd.notna(lt_loss) and lt_loss > 20:
         score += 15
 
-    # Collection Efficiency
     if pd.notna(collection) and collection < 80:
         score += 20
-
-    # Data-quality issues are NOT added to inspection risk.
 
     return min(score, 100)
 
 
 def get_risk_level(score):
-
     if score >= 60:
         return "High"
-
     elif score >= 30:
         return "Medium"
-
     return "Low"
 
 
@@ -271,7 +242,6 @@ def get_risk_level(score):
 # =====================================================
 
 def check_quality(row):
-
     flags = []
 
     supplied = row.get("lt_input_mu_est")
@@ -284,24 +254,13 @@ def check_quality(row):
     if pd.isna(sold):
         flags.append("Missing sold data")
 
-    if (
-        pd.notna(supplied)
-        and pd.notna(sold)
-        and sold > supplied
-    ):
+    if pd.notna(supplied) and pd.notna(sold) and sold > supplied:
         flags.append("Sold exceeds input - verify")
 
-    if (
-        pd.notna(collection)
-        and collection > 100
-    ):
-        flags.append(
-            "Collection efficiency above 100% - verify"
-        )
+    if pd.notna(collection) and collection > 100:
+        flags.append("Collection efficiency above 100% - verify")
 
-    existing_flag = str(
-        row.get("data_check", "")
-    ).strip()
+    existing_flag = str(row.get("data_check", "")).strip()
 
     if existing_flag:
         flags.append(existing_flag)
@@ -313,64 +272,111 @@ def check_quality(row):
 
 
 # =====================================================
-# 7. ADD ANALYSIS COLUMNS
+# 7. ISOLATION FOREST ML ANOMALY DETECTION
 # =====================================================
 
-def add_analysis_columns(data):
-
+def add_ml_anomaly_detection(data):
     data = data.copy()
 
-    if data.empty:
+    data["ml_status"] = "Insufficient data"
+    data["ml_anomaly_score"] = None
 
-        data["risk_score"] = pd.Series(dtype="float")
-        data["risk_level"] = pd.Series(dtype="object")
-        data["data_quality_flag"] = pd.Series(dtype="object")
-
+    # Isolation Forest needs multiple records.
+    if len(data) < 5:
         return data
 
-    # Inspection risk calculation
-    data["risk_score"] = data.apply(
-        calculate_risk,
-        axis=1
-    )
+    features = data[ML_FEATURES].copy()
 
-    data["risk_level"] = data["risk_score"].apply(
-        get_risk_level
-    )
+    # Remove columns that contain no usable values.
+    usable_columns = [
+        col for col in ML_FEATURES
+        if features[col].notna().any()
+    ]
 
-    # Independent data quality checking
-    data["data_quality_flag"] = data.apply(
-        check_quality,
-        axis=1
-    )
+    if not usable_columns:
+        return data
+
+    features = features[usable_columns]
+
+    # Fill missing values using median values.
+    imputer = SimpleImputer(strategy="median")
+
+    try:
+        X = imputer.fit_transform(features)
+
+        # Avoid training on identical records.
+        if pd.DataFrame(X).drop_duplicates().shape[0] < 2:
+            return data
+
+        model = IsolationForest(
+            n_estimators=200,
+            contamination="auto",
+            random_state=42
+        )
+
+        predictions = model.fit_predict(X)
+        scores = model.decision_function(X)
+
+        data["ml_status"] = [
+            "Anomaly" if prediction == -1 else "Normal"
+            for prediction in predictions
+        ]
+
+        data["ml_anomaly_score"] = scores
+
+    except Exception:
+        data["ml_status"] = "ML unavailable"
 
     return data
 
 
 # =====================================================
-# 8. LOAD DATA
+# 8. ADD ANALYSIS COLUMNS
+# =====================================================
+
+def add_analysis_columns(data):
+    data = data.copy()
+
+    if data.empty:
+        data["risk_score"] = pd.Series(dtype="float")
+        data["risk_level"] = pd.Series(dtype="object")
+        data["data_quality_flag"] = pd.Series(dtype="object")
+        return data
+
+    data["risk_score"] = data.apply(calculate_risk, axis=1)
+
+    data["risk_level"] = data["risk_score"].apply(get_risk_level)
+
+    data["data_quality_flag"] = data.apply(check_quality, axis=1)
+
+    return data
+
+
+def analyse_batch(data):
+    data = add_analysis_columns(data)
+    data = add_ml_anomaly_detection(data)
+    return data
+
+
+# =====================================================
+# 9. LOAD DATA
 # =====================================================
 
 def load_dashboard_data():
-
     frames = []
 
     if os.path.exists(DATA_PATH):
-
         try:
             base = pd.read_csv(DATA_PATH)
             frames.append(prepare_data(base))
-
         except Exception:
             pass
 
     conn = get_connection()
 
     try:
-
         uploaded = pd.read_sql_query(
-            "SELECT * FROM uploaded_records",
-            conn
+            "SELECT * FROM uploaded_records", conn
         )
 
         if not uploaded.empty:
@@ -386,35 +392,26 @@ def load_dashboard_data():
             prepare_data(pd.DataFrame(columns=REQUIRED_COLUMNS))
         )
 
-    combined = pd.concat(
-        frames,
-        ignore_index=True
-    )
+    combined = pd.concat(frames, ignore_index=True)
 
     return add_analysis_columns(combined)
 
 
 def get_batches():
-
     conn = get_connection()
 
-    batches = pd.read_sql_query(
-        """
+    batches = pd.read_sql_query("""
         SELECT *
         FROM upload_batches
         WHERE status = 'Analysed'
         ORDER BY uploaded_at DESC
-        """,
-        conn
-    )
+    """, conn)
 
     conn.close()
-
     return batches
 
 
 def get_batch_records(batch_id):
-
     conn = get_connection()
 
     records = pd.read_sql_query(
@@ -430,25 +427,21 @@ def get_batch_records(batch_id):
     conn.close()
 
     if records.empty:
-        return add_analysis_columns(
-            prepare_data(pd.DataFrame(columns=REQUIRED_COLUMNS))
-        )
+        empty = prepare_data(pd.DataFrame(columns=REQUIRED_COLUMNS))
+        return analyse_batch(empty)
 
-    return add_analysis_columns(
-        prepare_data(records)
-    )
+    return analyse_batch(prepare_data(records))
 
 
 df = load_dashboard_data()
 
 
 # =====================================================
-# 9. DARK PREMIUM DESIGN
+# 10. DARK PREMIUM DESIGN
 # =====================================================
 
 st.markdown("""
 <style>
-
 .stApp {
     background:
         radial-gradient(circle at 85% 5%, #12335b 0%, transparent 30%),
@@ -640,21 +633,6 @@ hr {
     font-size: 12px;
 }
 
-.priority-high {
-    color: #ff6879;
-    font-weight: 800;
-}
-
-.priority-medium {
-    color: #ffc15e;
-    font-weight: 800;
-}
-
-.priority-low {
-    color: #42d6a4;
-    font-weight: 800;
-}
-
 @keyframes slideUp {
     from {
         opacity: 0;
@@ -665,13 +643,12 @@ hr {
         transform: translateY(0);
     }
 }
-
 </style>
 """, unsafe_allow_html=True)
 
 
 # =====================================================
-# 10. TOP NAVIGATION
+# 11. TOP NAVIGATION
 # =====================================================
 
 st.markdown("""
@@ -689,20 +666,14 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 pages = [
-    "Home",
-    "Dashboard",
-    "Area Analysis",
-    "Upload Data",
-    "Inspection Reports",
-    "About"
+    "Home", "Dashboard", "Area Analysis",
+    "Upload Data", "Inspection Reports", "About"
 ]
 
 nav_columns = st.columns(6)
 
 for i, page_name in enumerate(pages):
-
     with nav_columns[i]:
-
         st.button(
             page_name,
             key=f"navigation_{page_name}",
@@ -720,13 +691,12 @@ st.markdown("---")
 
 
 # =====================================================
-# 11. DISCOM FILTER
+# 12. DISCOM FILTER
 # =====================================================
 
 filter_col, status_col = st.columns([3, 2])
 
 with filter_col:
-
     st.markdown(
         "<span style='color:#55d9e9;font-weight:700;'>"
         "⚡ SELECT DISTRIBUTION NETWORK</span>",
@@ -738,16 +708,13 @@ with filter_col:
     selected_discom = st.selectbox(
         "Distribution Company",
         discom_options,
-        index=discom_options.index(
-            st.session_state.active_discom
-        ),
+        index=discom_options.index(st.session_state.active_discom),
         key="discom_filter"
     )
 
     st.session_state.active_discom = selected_discom
 
 with status_col:
-
     st.markdown(
         "<div style='text-align:right;padding-top:25px;"
         "color:#8ea8c4;font-size:13px;'>"
@@ -755,20 +722,16 @@ with status_col:
         unsafe_allow_html=True
     )
 
-
 if selected_discom == "All":
     filtered_df = df.copy()
 else:
-    filtered_df = df[
-        df["discom"] == selected_discom
-    ].copy()
-
+    filtered_df = df[df["discom"] == selected_discom].copy()
 
 page = st.session_state.active_page
 
 
 # =====================================================
-# 12. HOME PAGE
+# 13. HOME PAGE
 # =====================================================
 
 if page == "Home":
@@ -808,15 +771,12 @@ if page == "Home":
     ]
 
     for start in [0, 2]:
-
         cols = st.columns(2)
 
         for j in range(2):
-
             code, region, description, symbol = cards[start + j]
 
             with cols[j]:
-
                 st.markdown(f"""
                 <div class="discom-card">
                     <div class="card-label">{region}</div>
@@ -853,8 +813,8 @@ if page == "Home":
     with f2:
         st.markdown("""
         <div class="feature-card">
-            <h3>🔍 Risk Detection</h3>
-            <p>Identify unusual patterns and rank areas for review.</p>
+            <h3>🔍 AI Anomaly Detection</h3>
+            <p>Use machine learning to identify unusual data patterns.</p>
         </div>
         """, unsafe_allow_html=True)
 
@@ -873,36 +833,30 @@ if page == "Home":
 
 
 # =====================================================
-# 13. DASHBOARD
+# 14. DASHBOARD
 # =====================================================
 
 elif page == "Dashboard":
 
     st.markdown("## 📊 Smart Monitoring Dashboard")
-
     st.caption(f"Network: {selected_discom}")
 
     if filtered_df.empty:
-
         st.warning("No records are available for this selection.")
 
     else:
-
         supply = filtered_df["lt_input_mu_est"].sum()
         sold = filtered_df["lt_sold_mu"].sum()
         difference = supply - sold
         avg_loss = filtered_df["atc_loss_pct"].mean()
 
-        high_risk = (
-            filtered_df["risk_level"] == "High"
-        ).sum()
+        high_risk = (filtered_df["risk_level"] == "High").sum()
 
         a, b, c, d = st.columns(4)
 
         a.metric("⚡ Total Input", f"{supply:,.2f} MU")
         b.metric("📦 Total Sold", f"{sold:,.2f} MU")
         c.metric("📉 Input - Sold", f"{difference:,.2f} MU")
-
         d.metric(
             "📊 Average AT&C Loss",
             f"{avg_loss:.2f}%" if pd.notna(avg_loss) else "N/A"
@@ -914,17 +868,51 @@ elif page == "Dashboard":
         f.metric("🔴 High Risk Records", int(high_risk))
         g.metric("📁 Total Records", len(filtered_df))
 
+        # ML metrics are calculated from the latest successful upload only.
+        latest_id = st.session_state.latest_batch_id
+
+        if latest_id:
+            ml_dashboard = get_batch_records(latest_id)
+
+            if selected_discom != "All":
+                ml_dashboard = ml_dashboard[
+                    ml_dashboard["discom"] == selected_discom
+                ]
+
+            if not ml_dashboard.empty:
+                anomaly_count = (
+                    ml_dashboard["ml_status"] == "Anomaly"
+                ).sum()
+
+                normal_count = (
+                    ml_dashboard["ml_status"] == "Normal"
+                ).sum()
+
+                st.markdown("### 🤖 ML Anomaly Detection")
+
+                m1, m2, m3 = st.columns(3)
+
+                m1.metric("🚩 ML Anomalies", int(anomaly_count))
+                m2.metric("✅ Normal Records", int(normal_count))
+                m3.metric(
+                    "📁 Analysed Upload Records",
+                    len(ml_dashboard)
+                )
+
+                st.caption(
+                    "ML indicators are based on the latest successful "
+                    "officer upload, not the sample dashboard dataset."
+                )
+
         st.markdown("---")
 
         left, right = st.columns(2)
 
         with left:
-
             st.markdown("### Supply vs Billed Units")
 
             chart_data = filtered_df.groupby(
-                "division",
-                as_index=False
+                "division", as_index=False
             )[["lt_input_mu_est", "lt_sold_mu"]].sum()
 
             chart_data = chart_data.melt(
@@ -939,10 +927,7 @@ elif page == "Dashboard":
                 y="Units (MU)",
                 color="Type",
                 barmode="group",
-                color_discrete_sequence=[
-                    "#17bce0",
-                    "#31cda4"
-                ]
+                color_discrete_sequence=["#17bce0", "#31cda4"]
             )
 
             fig.update_layout(
@@ -952,22 +937,15 @@ elif page == "Dashboard":
                 margin=dict(l=10, r=10, t=25, b=10)
             )
 
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
+            st.plotly_chart(fig, use_container_width=True)
 
         with right:
-
             st.markdown("### Risk Distribution")
 
             risk_counts = (
                 filtered_df["risk_level"]
                 .value_counts()
-                .reindex(
-                    ["High", "Medium", "Low"],
-                    fill_value=0
-                )
+                .reindex(["High", "Medium", "Low"], fill_value=0)
                 .rename_axis("Risk Level")
                 .reset_index(name="Records")
             )
@@ -990,36 +968,26 @@ elif page == "Dashboard":
                 paper_bgcolor="rgba(0,0,0,0)"
             )
 
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
+            st.plotly_chart(fig, use_container_width=True)
 
         st.markdown("### Division Risk Ranking")
 
         ranking = filtered_df.sort_values(
-            "risk_score",
-            ascending=False
+            "risk_score", ascending=False
         )
 
         st.dataframe(
-            ranking[
-                [
-                    "discom",
-                    "division",
-                    "atc_loss_pct",
-                    "risk_score",
-                    "risk_level",
-                    "data_quality_flag"
-                ]
-            ],
+            ranking[[
+                "discom", "division", "atc_loss_pct",
+                "risk_score", "risk_level", "data_quality_flag"
+            ]],
             use_container_width=True,
             hide_index=True
         )
 
 
 # =====================================================
-# 14. AREA ANALYSIS
+# 15. AREA ANALYSIS
 # =====================================================
 
 elif page == "Area Analysis":
@@ -1027,11 +995,9 @@ elif page == "Area Analysis":
     st.markdown("## 🔎 Area-wise Electricity Analysis")
 
     if filtered_df.empty:
-
         st.warning("No records are available.")
 
     else:
-
         years = sorted(
             filtered_df["financial_year"].dropna().unique().tolist()
         )
@@ -1051,14 +1017,10 @@ elif page == "Area Analysis":
         left, right = st.columns(2)
 
         with left:
-
             st.markdown("### AT&C Loss by Division")
 
             fig = px.bar(
-                analysis.sort_values(
-                    "atc_loss_pct",
-                    ascending=False
-                ),
+                analysis.sort_values("atc_loss_pct", ascending=False),
                 x="division",
                 y="atc_loss_pct",
                 color="risk_level",
@@ -1075,13 +1037,9 @@ elif page == "Area Analysis":
                 plot_bgcolor="rgba(0,0,0,0)"
             )
 
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
+            st.plotly_chart(fig, use_container_width=True)
 
         with right:
-
             st.markdown("### Collection Efficiency")
 
             fig = px.bar(
@@ -1098,10 +1056,7 @@ elif page == "Area Analysis":
                 plot_bgcolor="rgba(0,0,0,0)"
             )
 
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
+            st.plotly_chart(fig, use_container_width=True)
 
         st.markdown("### Detailed Division Records")
 
@@ -1120,7 +1075,7 @@ elif page == "Area Analysis":
 
 
 # =====================================================
-# 15. UPLOAD DATA
+# 16. UPLOAD DATA
 # =====================================================
 
 elif page == "Upload Data":
@@ -1149,9 +1104,7 @@ elif page == "Upload Data":
     current_file_signature = None
 
     if uploaded_file is not None:
-
         try:
-
             file_bytes = uploaded_file.getvalue()
 
             current_file_signature = hashlib.sha256(
@@ -1159,14 +1112,11 @@ elif page == "Upload Data":
             ).hexdigest()
 
             try:
-
                 raw_upload_df = pd.read_csv(
                     io.BytesIO(file_bytes),
                     encoding="utf-8-sig"
                 )
-
             except UnicodeDecodeError:
-
                 raw_upload_df = pd.read_csv(
                     io.BytesIO(file_bytes),
                     encoding="cp1252"
@@ -1191,23 +1141,17 @@ elif page == "Upload Data":
             ]
 
             if missing:
-
                 st.error(
-                    "Missing required columns: "
-                    + ", ".join(missing)
+                    "Missing required columns: " + ", ".join(missing)
                 )
 
             elif upload_df.empty:
-
                 st.error("The CSV file contains no records.")
 
             else:
-
                 st.markdown("### Step 2: Preview Uploaded Data")
 
-                st.write(
-                    f"**Total records found:** {len(upload_df)}"
-                )
+                st.write(f"**Total records found:** {len(upload_df)}")
 
                 st.write(
                     "**Districts / divisions found:** "
@@ -1222,8 +1166,8 @@ elif page == "Upload Data":
                 st.markdown("### Step 3: Validate and Analyse")
 
                 st.caption(
-                    "The system will validate the data, calculate "
-                    "preliminary risk scores and generate inspection priorities."
+                    "The system validates the data, calculates "
+                    "rule-based risk scores and runs ML anomaly detection."
                 )
 
                 if st.button(
@@ -1231,7 +1175,6 @@ elif page == "Upload Data":
                     type="primary",
                     use_container_width=True
                 ):
-
                     invalid_discoms = upload_df[
                         ~upload_df["discom"].isin(DISCOMS.keys())
                     ]
@@ -1247,46 +1190,43 @@ elif page == "Upload Data":
                     )
 
                     if not invalid_discoms.empty:
-
                         st.error(
                             "Invalid DISCOM names. Use TPCODL, "
                             "TPNODL, TPWODL or TPSODL."
                         )
 
                     elif invalid_numbers.any():
-
                         st.error(
                             "Some required numeric fields are missing "
                             "or invalid. Please correct your CSV."
                         )
 
                     elif invalid_divisions.any():
-
                         st.error(
                             "Some district/division names are missing. "
                             "Please correct your CSV."
                         )
 
                     elif upload_df.empty:
-
                         st.error("No records found.")
 
                     else:
+                        # Run ML and rule-based analysis before saving.
+                        analysed_upload = analyse_batch(upload_df)
 
                         batch_id = str(uuid.uuid4())
                         uploaded_at = datetime.now().isoformat()
 
-                        upload_df["uploaded_at"] = uploaded_at
-                        upload_df["batch_id"] = batch_id
+                        analysed_upload["uploaded_at"] = uploaded_at
+                        analysed_upload["batch_id"] = batch_id
 
-                        upload_df["data_check"] = (
-                            upload_df["data_check"].fillna("")
+                        analysed_upload["data_check"] = (
+                            analysed_upload["data_check"].fillna("")
                         )
 
                         conn = get_connection()
 
                         try:
-
                             conn.execute(
                                 """
                                 INSERT INTO upload_batches
@@ -1297,19 +1237,17 @@ elif page == "Upload Data":
                                 (
                                     batch_id,
                                     uploaded_file.name,
-                                    len(upload_df),
+                                    len(analysed_upload),
                                     uploaded_at,
                                     "Analysed"
                                 )
                             )
 
                             save_columns = REQUIRED_COLUMNS + [
-                                "data_check",
-                                "uploaded_at",
-                                "batch_id"
+                                "data_check", "uploaded_at", "batch_id"
                             ]
 
-                            upload_df[save_columns].to_sql(
+                            analysed_upload[save_columns].to_sql(
                                 "uploaded_records",
                                 conn,
                                 if_exists="append",
@@ -1325,33 +1263,32 @@ elif page == "Upload Data":
                             )
 
                             st.success(
-                                f"Successfully analysed {len(upload_df)} records!"
+                                f"Successfully analysed "
+                                f"{len(analysed_upload)} records!"
                             )
 
+                            st.info(
+                                "Isolation Forest ML analysis has been "
+                                "run on this uploaded batch."
+                            )
+
+                            st.rerun()
+
                         except Exception as error:
-
                             conn.rollback()
-
                             st.error(
-                                f"Could not save the uploaded data: {error}"
+                                f"Could not save uploaded data: {error}"
                             )
 
                         finally:
                             conn.close()
 
         except Exception as error:
+            st.error(f"Could not process the CSV file: {error}")
 
-            st.error(
-                f"Could not process the CSV file: {error}"
-            )
-
-    # Show priority only for the currently analysed file.
-
+    # Show results only when the selected file was analysed.
     latest_id = st.session_state.latest_batch_id
-
-    latest_signature = (
-        st.session_state.latest_batch_file_signature
-    )
+    latest_signature = st.session_state.latest_batch_file_signature
 
     show_latest_priority = (
         uploaded_file is not None
@@ -1367,79 +1304,67 @@ elif page == "Upload Data":
         if not latest_records.empty:
 
             st.markdown("---")
-
             st.markdown("## 🎯 Possible Inspection Priority")
 
             st.success(
-                "Analysis completed. This priority list comes "
-                "from the currently selected and analysed officer upload."
+                "Analysis completed for the currently selected upload."
             )
 
             latest_records = latest_records.sort_values(
-                "risk_score",
-                ascending=False
+                "risk_score", ascending=False
             )
 
-            high = (
-                latest_records["risk_level"] == "High"
+            high = (latest_records["risk_level"] == "High").sum()
+            medium = (latest_records["risk_level"] == "Medium").sum()
+            low = (latest_records["risk_level"] == "Low").sum()
+            anomalies = (
+                latest_records["ml_status"] == "Anomaly"
             ).sum()
 
-            medium = (
-                latest_records["risk_level"] == "Medium"
-            ).sum()
-
-            low = (
-                latest_records["risk_level"] == "Low"
-            ).sum()
-
-            a, b, c = st.columns(3)
+            a, b, c, d = st.columns(4)
 
             a.metric("🔴 High Priority", int(high))
             b.metric("🟠 Medium Priority", int(medium))
             c.metric("🟢 Low Priority", int(low))
+            d.metric("🤖 ML Anomalies", int(anomalies))
 
             st.markdown("### District-wise Priority Ranking")
 
             st.dataframe(
-                latest_records[
-                    [
-                        "discom",
-                        "division",
-                        "atc_loss_pct",
-                        "lt_loss_pct",
-                        "collection_eff_pct",
-                        "risk_score",
-                        "risk_level",
-                        "data_quality_flag"
-                    ]
-                ],
+                latest_records[[
+                    "discom", "division", "atc_loss_pct",
+                    "lt_loss_pct", "collection_eff_pct",
+                    "risk_score", "risk_level",
+                    "ml_status", "ml_anomaly_score",
+                    "data_quality_flag"
+                ]],
                 use_container_width=True,
                 hide_index=True
             )
 
             st.info(
-                "These are preliminary inspection priorities based on "
-                "uploaded indicators. They are not proof of electricity theft."
+                "An ML anomaly indicates an unusual pattern, not "
+                "confirmed electricity theft. All flags require "
+                "technical and administrative verification."
             )
 
             st.download_button(
-                "⬇ Download Possible Inspection Priority",
+                "⬇ Download ML Inspection Analysis",
                 latest_records.to_csv(index=False).encode("utf-8"),
-                file_name="possible_inspection_priority.csv",
+                file_name="smartinspection_ml_analysis.csv",
                 mime="text/csv"
             )
 
     elif uploaded_file is not None:
-
         st.info(
-            "This file has not been analysed yet. "
-            "Click 'Analyse Data & Generate Priority' to generate "
-            "its inspection priority. Previous upload results are hidden."
+            "This file has not been analysed yet. Click "
+            "'Analyse Data & Generate Priority' to generate its results. "
+            "Previous upload results are hidden."
         )
 
 
 # =====================================================
-# 16. INSPECTION REPORTS
+# 17. INSPECTION REPORTS
 # =====================================================
 
 elif page == "Inspection Reports":
@@ -1447,18 +1372,16 @@ elif page == "Inspection Reports":
     st.markdown("## 📋 Inspection Management")
 
     st.write(
-        "Inspection reports are generated only from officer-uploaded "
+        "Reports are generated only from officer-uploaded "
         "and analysed data."
     )
 
     batches = get_batches()
 
     if batches.empty:
-
         st.warning(
             "No inspection reports are available yet. "
-            "Please upload a CSV file and click "
-            "'Analyse Data & Generate Priority' first."
+            "Upload and analyse a CSV file first."
         )
 
         st.markdown("""
@@ -1466,16 +1389,14 @@ elif page == "Inspection Reports":
             <h3>📤 Waiting for Officer Data</h3>
             <p>
                 Once an officer uploads and analyses electricity data,
-                the possible inspection priority and corresponding
-                district reports will appear here.
+                the possible inspection priority and ML results
+                will appear here.
             </p>
         </div>
         """, unsafe_allow_html=True)
 
     else:
-
         batch_options = batches["batch_id"].tolist()
-
         default_batch = st.session_state.latest_batch_id
 
         if default_batch not in batch_options:
@@ -1490,15 +1411,13 @@ elif page == "Inspection Reports":
             format_func=lambda x: (
                 str(
                     batches.loc[
-                        batches["batch_id"] == x,
-                        "file_name"
+                        batches["batch_id"] == x, "file_name"
                     ].iloc[0]
                 )
                 + " | "
                 + str(
                     batches.loc[
-                        batches["batch_id"] == x,
-                        "uploaded_at"
+                        batches["batch_id"] == x, "uploaded_at"
                     ].iloc[0]
                 )[:16]
             )
@@ -1507,61 +1426,48 @@ elif page == "Inspection Reports":
         report_df = get_batch_records(selected_batch)
 
         if selected_discom != "All":
-
             report_df = report_df[
                 report_df["discom"] == selected_discom
             ].copy()
 
         if report_df.empty:
-
             st.warning(
-                "No uploaded records are available for the selected "
-                "DISCOM in this batch."
+                "No uploaded records are available for this DISCOM "
+                "in this batch."
             )
 
         else:
-
             report_df = report_df.sort_values(
-                "risk_score",
-                ascending=False
+                "risk_score", ascending=False
             )
 
             st.markdown("### Possible Inspection Priority")
 
-            high = (
-                report_df["risk_level"] == "High"
+            high = (report_df["risk_level"] == "High").sum()
+            medium = (report_df["risk_level"] == "Medium").sum()
+            low = (report_df["risk_level"] == "Low").sum()
+            anomalies = (
+                report_df["ml_status"] == "Anomaly"
             ).sum()
 
-            medium = (
-                report_df["risk_level"] == "Medium"
-            ).sum()
+            a, b, c, d, e = st.columns(5)
 
-            low = (
-                report_df["risk_level"] == "Low"
-            ).sum()
-
-            a, b, c, d = st.columns(4)
-
-            a.metric("Total District Records", len(report_df))
+            a.metric("Total Records", len(report_df))
             b.metric("🔴 High Priority", int(high))
             c.metric("🟠 Medium Priority", int(medium))
             d.metric("🟢 Low Priority", int(low))
+            e.metric("🤖 ML Anomalies", int(anomalies))
 
             st.markdown("### District-wise Inspection Ranking")
 
             st.dataframe(
-                report_df[
-                    [
-                        "discom",
-                        "division",
-                        "atc_loss_pct",
-                        "lt_loss_pct",
-                        "collection_eff_pct",
-                        "risk_score",
-                        "risk_level",
-                        "data_quality_flag"
-                    ]
-                ],
+                report_df[[
+                    "discom", "division", "atc_loss_pct",
+                    "lt_loss_pct", "collection_eff_pct",
+                    "risk_score", "risk_level",
+                    "ml_status", "ml_anomaly_score",
+                    "data_quality_flag"
+                ]],
                 use_container_width=True,
                 hide_index=True
             )
@@ -1578,10 +1484,7 @@ elif page == "Inspection Reports":
             st.markdown("### 📝 Record an Inspection")
 
             division_list = (
-                report_df["division"]
-                .dropna()
-                .unique()
-                .tolist()
+                report_df["division"].dropna().unique().tolist()
             )
 
             with st.form("inspection_form"):
@@ -1598,19 +1501,12 @@ elif page == "Inspection Reports":
 
                 status = st.selectbox(
                     "Inspection Status",
-                    [
-                        "Pending",
-                        "In Progress",
-                        "Completed"
-                    ]
+                    ["Pending", "In Progress", "Completed"]
                 )
 
-                submit = st.form_submit_button(
-                    "SAVE INSPECTION"
-                )
+                submit = st.form_submit_button("SAVE INSPECTION")
 
                 if submit:
-
                     row = report_df[
                         report_df["division"] == division
                     ].iloc[0]
@@ -1638,14 +1534,10 @@ elif page == "Inspection Reports":
                     conn.commit()
                     conn.close()
 
-                    st.success(
-                        "Inspection record saved successfully!"
-                    )
-
+                    st.success("Inspection record saved successfully!")
                     st.rerun()
 
             st.markdown("---")
-
             st.markdown("### Saved Inspection History")
 
             conn = get_connection()
@@ -1664,22 +1556,21 @@ elif page == "Inspection Reports":
             conn.close()
 
             if selected_discom != "All" and not history.empty:
-
                 history = history[
                     history["discom"] == selected_discom
                 ]
 
             if history.empty:
-
                 st.info(
                     "No field inspection records have been saved "
                     "for this uploaded batch yet."
                 )
 
             else:
-
                 st.dataframe(
-                    history.drop(columns=["batch_id"], errors="ignore"),
+                    history.drop(
+                        columns=["batch_id"], errors="ignore"
+                    ),
                     use_container_width=True,
                     hide_index=True
                 )
@@ -1693,7 +1584,7 @@ elif page == "Inspection Reports":
 
 
 # =====================================================
-# 17. ABOUT
+# 18. ABOUT
 # =====================================================
 
 elif page == "About":
@@ -1717,10 +1608,10 @@ elif page == "About":
     st.markdown("""
     1. An officer uploads electricity distribution data.
     2. The system validates the uploaded records.
-    3. A preliminary rule-based risk score is calculated.
-    4. Districts are ranked according to possible inspection priority.
-    5. Inspection reports are generated from the analysed upload.
-    6. Field inspection records can be saved and reviewed.
+    3. Rule-based preliminary risk scores are calculated.
+    4. Isolation Forest identifies unusual patterns in the upload.
+    5. Districts are ranked for possible inspection.
+    6. Reports and field inspection records can be saved and reviewed.
     """)
 
     st.markdown("### 🛠 Technology Stack")
@@ -1731,17 +1622,19 @@ elif page == "About":
     - Pandas
     - Plotly
     - SQLite
+    - Scikit-learn
+    - Isolation Forest
     """)
 
     st.warning(
-        "This prototype does not prove electricity theft. "
-        "All flagged records require further technical and "
-        "administrative verification."
+        "An anomaly is not proof of electricity theft. "
+        "ML outputs are experimental and require further "
+        "technical and administrative verification."
     )
 
 
 # =====================================================
-# 18. FOOTER
+# 19. FOOTER
 # =====================================================
 
 st.markdown("""
