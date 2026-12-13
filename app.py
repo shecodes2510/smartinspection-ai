@@ -4,6 +4,7 @@ import pandas as pd
 import plotly.express as px
 import sqlite3
 import os
+import uuid
 from datetime import datetime
 
 # =====================================================
@@ -58,6 +59,9 @@ if "active_page" not in st.session_state:
 if "active_discom" not in st.session_state:
     st.session_state.active_discom = "All"
 
+if "latest_batch_id" not in st.session_state:
+    st.session_state.latest_batch_id = None
+
 
 def go_to_page(page):
     st.session_state.active_page = page
@@ -77,7 +81,18 @@ def get_connection():
 
 
 def initialise_database():
+
     conn = get_connection()
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS upload_batches (
+            batch_id TEXT PRIMARY KEY,
+            file_name TEXT,
+            record_count INTEGER,
+            uploaded_at TEXT,
+            status TEXT
+        )
+    """)
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS uploaded_records (
@@ -92,7 +107,8 @@ def initialise_database():
             collection_eff_pct REAL,
             atc_loss_pct REAL,
             data_check TEXT,
-            uploaded_at TEXT
+            uploaded_at TEXT,
+            batch_id TEXT
         )
     """)
 
@@ -104,15 +120,36 @@ def initialise_database():
             risk_level TEXT,
             remarks TEXT,
             status TEXT,
-            created_at TEXT
+            created_at TEXT,
+            batch_id TEXT
         )
     """)
+
+    # Migration for databases created by the earlier app version.
+    for table, column, definition in [
+        ("uploaded_records", "batch_id", "TEXT"),
+        ("uploaded_records", "uploaded_at", "TEXT"),
+        ("inspections", "batch_id", "TEXT")
+    ]:
+
+        existing = [
+            row[1]
+            for row in conn.execute(
+                f"PRAGMA table_info({table})"
+            ).fetchall()
+        ]
+
+        if column not in existing:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            )
 
     conn.commit()
     conn.close()
 
 
 initialise_database()
+
 
 # =====================================================
 # 4. DATA PROCESSING
@@ -121,7 +158,15 @@ initialise_database()
 def prepare_data(data):
 
     data = data.copy()
-    data.columns = [str(c).strip().lower() for c in data.columns]
+
+    data.columns = [
+        str(c).strip().lower()
+        for c in data.columns
+    ]
+
+    # Allow district column as an alternative to division.
+    if "division" not in data.columns and "district" in data.columns:
+        data = data.rename(columns={"district": "division"})
 
     for col in REQUIRED_COLUMNS:
         if col not in data.columns:
@@ -131,55 +176,40 @@ def prepare_data(data):
         data["data_check"] = ""
 
     for col in NUMERIC_COLUMNS:
-        data[col] = pd.to_numeric(data[col], errors="coerce")
+        data[col] = pd.to_numeric(
+            data[col],
+            errors="coerce"
+        )
 
     data["discom"] = (
-        data["discom"].fillna("").astype(str).str.strip().str.upper()
+        data["discom"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.upper()
     )
 
     data["division"] = (
-        data["division"].fillna("Unknown").astype(str).str.strip()
+        data["division"]
+        .fillna("Unknown")
+        .astype(str)
+        .str.strip()
     )
 
     data["financial_year"] = (
-        data["financial_year"].fillna("Not specified").astype(str)
+        data["financial_year"]
+        .fillna("Not specified")
+        .astype(str)
+        .str.strip()
     )
 
-    data["data_check"] = data["data_check"].fillna("").astype(str)
+    data["data_check"] = (
+        data["data_check"]
+        .fillna("")
+        .astype(str)
+    )
 
     return data
-
-
-def load_data():
-
-    frames = []
-
-    if os.path.exists(DATA_PATH):
-        try:
-            base = pd.read_csv(DATA_PATH)
-            frames.append(prepare_data(base))
-        except Exception:
-            pass
-
-    conn = get_connection()
-
-    try:
-        uploaded = pd.read_sql_query(
-            "SELECT * FROM uploaded_records", conn
-        )
-
-        if not uploaded.empty:
-            frames.append(prepare_data(uploaded))
-
-    except Exception:
-        pass
-
-    conn.close()
-
-    if not frames:
-        return prepare_data(pd.DataFrame(columns=REQUIRED_COLUMNS))
-
-    return pd.concat(frames, ignore_index=True)
 
 
 def calculate_risk(row):
@@ -193,6 +223,7 @@ def calculate_risk(row):
     supplied = row.get("lt_input_mu_est")
 
     if pd.notna(loss):
+
         if loss >= 40:
             score += 50
         elif loss >= 30:
@@ -222,18 +253,33 @@ def get_risk_level(score):
 
     if score >= 60:
         return "High"
+
     elif score >= 30:
         return "Medium"
 
     return "Low"
 
 
-df = load_data()
+def add_analysis_columns(data):
 
-if not df.empty:
+    data = data.copy()
 
-    df["risk_score"] = df.apply(calculate_risk, axis=1)
-    df["risk_level"] = df["risk_score"].apply(get_risk_level)
+    if data.empty:
+
+        data["risk_score"] = pd.Series(dtype="float")
+        data["risk_level"] = pd.Series(dtype="object")
+        data["data_quality_flag"] = pd.Series(dtype="object")
+
+        return data
+
+    data["risk_score"] = data.apply(
+        calculate_risk,
+        axis=1
+    )
+
+    data["risk_level"] = data["risk_score"].apply(
+        get_risk_level
+    )
 
     def check_quality(row):
 
@@ -257,10 +303,113 @@ if not df.empty:
 
         return "No basic check flagged"
 
-    df["data_quality_flag"] = df.apply(check_quality, axis=1)
+    data["data_quality_flag"] = data.apply(
+        check_quality,
+        axis=1
+    )
+
+    return data
+
 
 # =====================================================
-# 5. DARK PREMIUM DESIGN
+# 5. LOAD DATA
+# =====================================================
+
+def load_dashboard_data():
+
+    frames = []
+
+    # Sample data is retained for demonstration pages only.
+    if os.path.exists(DATA_PATH):
+
+        try:
+            base = pd.read_csv(DATA_PATH)
+            frames.append(prepare_data(base))
+
+        except Exception:
+            pass
+
+    # Uploaded records can also be used for dashboard analysis.
+    conn = get_connection()
+
+    try:
+
+        uploaded = pd.read_sql_query(
+            "SELECT * FROM uploaded_records",
+            conn
+        )
+
+        if not uploaded.empty:
+            frames.append(prepare_data(uploaded))
+
+    except Exception:
+        pass
+
+    conn.close()
+
+    if not frames:
+        return add_analysis_columns(
+            prepare_data(pd.DataFrame(columns=REQUIRED_COLUMNS))
+        )
+
+    combined = pd.concat(
+        frames,
+        ignore_index=True
+    )
+
+    return add_analysis_columns(combined)
+
+
+def get_batches():
+
+    conn = get_connection()
+
+    batches = pd.read_sql_query(
+        """
+        SELECT *
+        FROM upload_batches
+        WHERE status = 'Analysed'
+        ORDER BY uploaded_at DESC
+        """,
+        conn
+    )
+
+    conn.close()
+
+    return batches
+
+
+def get_batch_records(batch_id):
+
+    conn = get_connection()
+
+    records = pd.read_sql_query(
+        """
+        SELECT *
+        FROM uploaded_records
+        WHERE batch_id = ?
+        """,
+        conn,
+        params=(batch_id,)
+    )
+
+    conn.close()
+
+    if records.empty:
+        return add_analysis_columns(
+            prepare_data(pd.DataFrame(columns=REQUIRED_COLUMNS))
+        )
+
+    return add_analysis_columns(
+        prepare_data(records)
+    )
+
+
+df = load_dashboard_data()
+
+
+# =====================================================
+# 6. DARK PREMIUM DESIGN
 # =====================================================
 
 st.markdown("""
@@ -307,11 +456,7 @@ p, label, span {
     color: #50d8ef !important;
 }
 
-[data-testid="stMetricDelta"] {
-    color: #42d6a4 !important;
-}
-
-div[data-testid="stDataFrame"] {
+[data-testid="stDataFrame"] {
     border: 1px solid #254361;
     border-radius: 12px;
 }
@@ -328,14 +473,8 @@ div[data-testid="stDataFrame"] {
 .stButton > button:hover {
     background: linear-gradient(100deg, #12a4dc, #29d3d9);
     color: #061526;
-    transform: translateY(-3px);
+    transform: translateY(-2px);
     box-shadow: 0 7px 22px #00bce955;
-    border: 1px solid #5eeaff;
-}
-
-.stButton > button:focus {
-    color: white;
-    border-color: #5eeaff;
 }
 
 div[data-baseweb="select"] > div,
@@ -367,34 +506,21 @@ hr {
 }
 
 .hero {
-    position: relative;
-    overflow: hidden;
     background:
         radial-gradient(circle at 80% 30%, #167bb0 0%, transparent 35%),
         linear-gradient(115deg, #07182b, #103a62 60%, #075b79);
     border: 1px solid #28749a;
     border-radius: 22px;
-    padding: 52px 42px;
+    padding: 48px 40px;
     margin: 20px 0 30px 0;
     box-shadow: 0 15px 45px #00000055;
     animation: slideUp 0.8s ease;
-}
-
-.hero:after {
-    content: "⚡";
-    position: absolute;
-    right: 8%;
-    top: 5%;
-    font-size: 150px;
-    opacity: 0.12;
-    animation: float 4s ease-in-out infinite;
 }
 
 .hero h1 {
     font-size: clamp(32px, 5vw, 54px);
     line-height: 1.15;
     color: white !important;
-    margin-bottom: 12px;
 }
 
 .hero p {
@@ -480,6 +606,21 @@ hr {
     font-size: 12px;
 }
 
+.priority-high {
+    color: #ff6879;
+    font-weight: 800;
+}
+
+.priority-medium {
+    color: #ffc15e;
+    font-weight: 800;
+}
+
+.priority-low {
+    color: #42d6a4;
+    font-weight: 800;
+}
+
 @keyframes slideUp {
     from {
         opacity: 0;
@@ -491,25 +632,12 @@ hr {
     }
 }
 
-@keyframes float {
-    0%, 100% {
-        transform: translateY(0);
-    }
-    50% {
-        transform: translateY(-15px);
-    }
-}
-
-@keyframes fadeIn {
-    from {opacity: 0;}
-    to {opacity: 1;}
-}
-
 </style>
 """, unsafe_allow_html=True)
 
+
 # =====================================================
-# 6. TOP NAVIGATION BAR
+# 7. TOP NAVIGATION
 # =====================================================
 
 st.markdown("""
@@ -556,8 +684,9 @@ for i, page_name in enumerate(pages):
 
 st.markdown("---")
 
+
 # =====================================================
-# 7. DISCOM FILTER
+# 8. DISCOM FILTER
 # =====================================================
 
 filter_col, status_col = st.columns([3, 2])
@@ -570,12 +699,14 @@ with filter_col:
         unsafe_allow_html=True
     )
 
+    discom_options = ["All"] + list(DISCOMS.keys())
+
     selected_discom = st.selectbox(
         "Distribution Company",
-        ["All"] + list(DISCOMS.keys()),
-        index=(
-            ["All"] + list(DISCOMS.keys())
-        ).index(st.session_state.active_discom),
+        discom_options,
+        index=discom_options.index(
+            st.session_state.active_discom
+        ),
         key="discom_filter"
     )
 
@@ -590,15 +721,20 @@ with status_col:
         unsafe_allow_html=True
     )
 
+
 if selected_discom == "All":
     filtered_df = df.copy()
 else:
-    filtered_df = df[df["discom"] == selected_discom].copy()
+    filtered_df = df[
+        df["discom"] == selected_discom
+    ].copy()
+
 
 page = st.session_state.active_page
 
+
 # =====================================================
-# 8. HOME PAGE
+# 9. HOME PAGE
 # =====================================================
 
 if page == "Home":
@@ -656,7 +792,7 @@ if page == "Home":
                 """, unsafe_allow_html=True)
 
                 st.button(
-                    f"EXPLORE {code}  →",
+                    f"EXPLORE {code} →",
                     key=f"explore_{code}",
                     use_container_width=True,
                     on_click=select_discom,
@@ -692,17 +828,18 @@ if page == "Home":
         st.markdown("""
         <div class="feature-card">
             <h3>📋 Inspection Support</h3>
-            <p>Record field inspections and generate review reports.</p>
+            <p>Generate inspection priorities from officer-uploaded data.</p>
         </div>
         """, unsafe_allow_html=True)
 
     st.info(
-        "Risk scores are preliminary screening indicators. "
-        "They do not establish confirmed electricity theft."
+        "Inspection reports are generated only from analysed officer uploads. "
+        "Sample demonstration data is not used for inspection reports."
     )
 
+
 # =====================================================
-# 9. DASHBOARD
+# 10. DASHBOARD
 # =====================================================
 
 elif page == "Dashboard":
@@ -722,24 +859,25 @@ elif page == "Dashboard":
         difference = supply - sold
         avg_loss = filtered_df["atc_loss_pct"].mean()
 
-        high_risk = (filtered_df["risk_level"] == "High").sum()
+        high_risk = (
+            filtered_df["risk_level"] == "High"
+        ).sum()
 
         a, b, c, d = st.columns(4)
 
         a.metric("⚡ Total Input", f"{supply:,.2f} MU")
         b.metric("📦 Total Sold", f"{sold:,.2f} MU")
         c.metric("📉 Input - Sold", f"{difference:,.2f} MU")
+
         d.metric(
             "📊 Average AT&C Loss",
             f"{avg_loss:.2f}%" if pd.notna(avg_loss) else "N/A"
         )
 
-        st.write("")
-
         e, f, g = st.columns(3)
 
         e.metric("🏢 Divisions", filtered_df["division"].nunique())
-        f.metric("🔴 High Risk", int(high_risk))
+        f.metric("🔴 High Risk Records", int(high_risk))
         g.metric("📁 Total Records", len(filtered_df))
 
         st.markdown("---")
@@ -751,7 +889,8 @@ elif page == "Dashboard":
             st.markdown("### Supply vs Billed Units")
 
             chart_data = filtered_df.groupby(
-                "division", as_index=False
+                "division",
+                as_index=False
             )[["lt_input_mu_est", "lt_sold_mu"]].sum()
 
             chart_data = chart_data.melt(
@@ -766,7 +905,10 @@ elif page == "Dashboard":
                 y="Units (MU)",
                 color="Type",
                 barmode="group",
-                color_discrete_sequence=["#17bce0", "#31cda4"]
+                color_discrete_sequence=[
+                    "#17bce0",
+                    "#31cda4"
+                ]
             )
 
             fig.update_layout(
@@ -776,7 +918,10 @@ elif page == "Dashboard":
                 margin=dict(l=10, r=10, t=25, b=10)
             )
 
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
 
         with right:
 
@@ -785,7 +930,10 @@ elif page == "Dashboard":
             risk_counts = (
                 filtered_df["risk_level"]
                 .value_counts()
-                .reindex(["High", "Medium", "Low"], fill_value=0)
+                .reindex(
+                    ["High", "Medium", "Low"],
+                    fill_value=0
+                )
                 .rename_axis("Risk Level")
                 .reset_index(name="Records")
             )
@@ -808,12 +956,16 @@ elif page == "Dashboard":
                 paper_bgcolor="rgba(0,0,0,0)"
             )
 
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
 
-        st.markdown("### 🏆 Division Risk Ranking")
+        st.markdown("### Division Risk Ranking")
 
         ranking = filtered_df.sort_values(
-            "risk_score", ascending=False
+            "risk_score",
+            ascending=False
         )
 
         st.dataframe(
@@ -831,8 +983,9 @@ elif page == "Dashboard":
             hide_index=True
         )
 
+
 # =====================================================
-# 10. AREA ANALYSIS
+# 11. AREA ANALYSIS
 # =====================================================
 
 elif page == "Area Analysis":
@@ -868,7 +1021,10 @@ elif page == "Area Analysis":
             st.markdown("### AT&C Loss by Division")
 
             fig = px.bar(
-                analysis.sort_values("atc_loss_pct", ascending=False),
+                analysis.sort_values(
+                    "atc_loss_pct",
+                    ascending=False
+                ),
                 x="division",
                 y="atc_loss_pct",
                 color="risk_level",
@@ -885,7 +1041,10 @@ elif page == "Area Analysis":
                 plot_bgcolor="rgba(0,0,0,0)"
             )
 
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
 
         with right:
 
@@ -905,7 +1064,10 @@ elif page == "Area Analysis":
                 plot_bgcolor="rgba(0,0,0,0)"
             )
 
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
 
         st.markdown("### Detailed Division Records")
 
@@ -922,8 +1084,9 @@ elif page == "Area Analysis":
             mime="text/csv"
         )
 
+
 # =====================================================
-# 11. UPLOAD DATA
+# 12. UPLOAD DATA
 # =====================================================
 
 elif page == "Upload Data":
@@ -931,18 +1094,22 @@ elif page == "Upload Data":
     st.markdown("## 📤 Upload Electricity Data")
 
     st.write(
-        "Upload a CSV file containing electricity distribution records."
+        "Upload electricity distribution records for one district, "
+        "multiple districts or all districts."
     )
 
     st.info(
-        "Required columns: financial_year, discom, division, "
-        "lt_consumers, lt_input_mu_est, lt_sold_mu, lt_loss_pct, "
-        "collection_eff_pct, atc_loss_pct"
+        "Required columns: financial_year, discom, division "
+        "(or district), lt_consumers, lt_input_mu_est, lt_sold_mu, "
+        "lt_loss_pct, collection_eff_pct and atc_loss_pct."
     )
+
+    st.markdown("### Step 1: Select CSV File")
 
     uploaded_file = st.file_uploader(
         "Choose your CSV file",
-        type=["csv"]
+        type=["csv"],
+        key="officer_csv_upload"
     )
 
     if uploaded_file is not None:
@@ -951,33 +1118,73 @@ elif page == "Upload Data":
 
             upload_df = pd.read_csv(uploaded_file)
 
-            upload_df.columns = [
-                str(c).strip().lower() for c in upload_df.columns
-            ]
+            upload_df = prepare_data(upload_df)
 
             missing = [
-                col for col in REQUIRED_COLUMNS
+                col
+                for col in REQUIRED_COLUMNS
                 if col not in upload_df.columns
+            ]
+
+            # prepare_data adds missing columns, so check original headers too.
+            original_columns = [
+                str(c).strip().lower()
+                for c in pd.read_csv(
+                    uploaded_file,
+                    nrows=0
+                ).columns
+            ]
+
+            if "district" in original_columns and "division" not in original_columns:
+                original_columns.append("division")
+
+            missing = [
+                col
+                for col in REQUIRED_COLUMNS
+                if col not in original_columns
             ]
 
             if missing:
 
                 st.error(
-                    "Missing required columns: " + ", ".join(missing)
+                    "Missing required columns: "
+                    + ", ".join(missing)
                 )
+
+            elif upload_df.empty:
+
+                st.error("The CSV file contains no records.")
 
             else:
 
-                upload_df = prepare_data(upload_df)
+                st.markdown("### Step 2: Preview Uploaded Data")
 
-                st.markdown("### Data Preview")
+                st.write(
+                    f"**Total records found:** {len(upload_df)}"
+                )
+
+                st.write(
+                    "**Districts / divisions found:** "
+                    + str(upload_df["division"].nunique())
+                )
 
                 st.dataframe(
                     upload_df.head(10),
                     use_container_width=True
                 )
 
-                if st.button("VALIDATE AND SAVE DATA", type="primary"):
+                st.markdown("### Step 3: Validate and Analyse")
+
+                st.caption(
+                    "The system will validate the data, calculate "
+                    "preliminary risk scores and generate inspection priorities."
+                )
+
+                if st.button(
+                    "⚡ ANALYSE DATA & GENERATE PRIORITY",
+                    type="primary",
+                    use_container_width=True
+                ):
 
                     invalid_discoms = upload_df[
                         ~upload_df["discom"].isin(DISCOMS.keys())
@@ -987,11 +1194,13 @@ elif page == "Upload Data":
                         NUMERIC_COLUMNS
                     ].isna().any(axis=1)
 
-                    if upload_df.empty:
+                    invalid_divisions = (
+                        upload_df["division"].isna()
+                        | upload_df["division"].astype(str).str.strip().eq("")
+                        | upload_df["division"].astype(str).str.strip().eq("Unknown")
+                    )
 
-                        st.error("The CSV contains no records.")
-
-                    elif len(invalid_discoms) > 0:
+                    if len(invalid_discoms) > 0:
 
                         st.error(
                             "Invalid DISCOM names. Use TPCODL, "
@@ -1005,165 +1214,415 @@ elif page == "Upload Data":
                             "or invalid. Please correct your CSV."
                         )
 
+                    elif invalid_divisions.any():
+
+                        st.error(
+                            "Some district/division names are missing. "
+                            "Please correct your CSV."
+                        )
+
+                    elif len(upload_df) == 0:
+
+                        st.error("No records found.")
+
                     else:
 
-                        upload_df["uploaded_at"] = datetime.now().isoformat()
+                        batch_id = str(uuid.uuid4())
+                        uploaded_at = datetime.now().isoformat()
 
-                        save_columns = REQUIRED_COLUMNS + [
-                            "data_check",
-                            "uploaded_at"
-                        ]
+                        upload_df["uploaded_at"] = uploaded_at
+                        upload_df["batch_id"] = batch_id
+
+                        upload_df["data_check"] = (
+                            upload_df["data_check"].fillna("")
+                        )
 
                         conn = get_connection()
 
-                        upload_df[save_columns].to_sql(
-                            "uploaded_records",
-                            conn,
-                            if_exists="append",
-                            index=False
-                        )
+                        try:
 
-                        conn.commit()
-                        conn.close()
+                            conn.execute(
+                                """
+                                INSERT INTO upload_batches
+                                (batch_id, file_name, record_count,
+                                 uploaded_at, status)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    batch_id,
+                                    uploaded_file.name,
+                                    len(upload_df),
+                                    uploaded_at,
+                                    "Analysed"
+                                )
+                            )
 
-                        st.success(
-                            f"Successfully saved {len(upload_df)} records!"
-                        )
+                            save_columns = REQUIRED_COLUMNS + [
+                                "data_check",
+                                "uploaded_at",
+                                "batch_id"
+                            ]
 
-                        st.cache_data.clear()
+                            upload_df[save_columns].to_sql(
+                                "uploaded_records",
+                                conn,
+                                if_exists="append",
+                                index=False
+                            )
+
+                            conn.commit()
+
+                            st.session_state.latest_batch_id = batch_id
+
+                            st.success(
+                                f"Successfully analysed {len(upload_df)} records!"
+                            )
+
+                        except Exception as error:
+
+                            conn.rollback()
+                            st.error(
+                                f"Could not save the uploaded data: {error}"
+                            )
+
+                        finally:
+                            conn.close()
 
         except Exception as error:
 
-            st.error(f"Could not process the CSV: {error}")
+            st.error(
+                f"Could not process the CSV file: {error}"
+            )
+
+    # Show priority from the latest successful upload.
+    latest_id = st.session_state.latest_batch_id
+
+    if latest_id:
+
+        latest_records = get_batch_records(latest_id)
+
+        if not latest_records.empty:
+
+            st.markdown("---")
+
+            st.markdown("## 🎯 Possible Inspection Priority")
+
+            st.success(
+                "Analysis completed. The following priority list "
+                "was generated from the officer's uploaded data."
+            )
+
+            latest_records = latest_records.sort_values(
+                "risk_score",
+                ascending=False
+            )
+
+            high = (
+                latest_records["risk_level"] == "High"
+            ).sum()
+
+            medium = (
+                latest_records["risk_level"] == "Medium"
+            ).sum()
+
+            low = (
+                latest_records["risk_level"] == "Low"
+            ).sum()
+
+            a, b, c = st.columns(3)
+
+            a.metric("🔴 High Priority", int(high))
+            b.metric("🟠 Medium Priority", int(medium))
+            c.metric("🟢 Low Priority", int(low))
+
+            st.markdown("### District-wise Priority Ranking")
+
+            st.dataframe(
+                latest_records[
+                    [
+                        "discom",
+                        "division",
+                        "atc_loss_pct",
+                        "lt_loss_pct",
+                        "collection_eff_pct",
+                        "risk_score",
+                        "risk_level",
+                        "data_quality_flag"
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.info(
+                "These are preliminary inspection priorities based on "
+                "the uploaded indicators. They are not proof of electricity theft."
+            )
+
+            st.download_button(
+                "⬇ Download Possible Inspection Priority",
+                latest_records.to_csv(index=False).encode("utf-8"),
+                file_name="possible_inspection_priority.csv",
+                mime="text/csv"
+            )
+
 
 # =====================================================
-# 12. INSPECTION REPORTS
+# 13. INSPECTION REPORTS
 # =====================================================
 
 elif page == "Inspection Reports":
 
     st.markdown("## 📋 Inspection Management")
 
-    if filtered_df.empty:
+    st.write(
+        "Inspection reports are generated only from officer-uploaded "
+        "and analysed data."
+    )
 
-        st.warning("No division data available.")
+    batches = get_batches()
+
+    if batches.empty:
+
+        st.warning(
+            "No inspection reports are available yet. "
+            "Please upload a CSV file and click "
+            "'Analyse Data & Generate Priority' first."
+        )
+
+        st.markdown("""
+        <div class="feature-card">
+            <h3>📤 Waiting for Officer Data</h3>
+            <p>
+                Once an officer uploads and analyses electricity data,
+                the possible inspection priority and corresponding
+                district reports will appear here.
+            </p>
+        </div>
+        """, unsafe_allow_html=True)
 
     else:
 
-        st.markdown("### Areas Prioritised for Verification")
+        batch_options = batches["batch_id"].tolist()
 
-        report_df = filtered_df.sort_values(
-            "risk_score", ascending=False
-        )
+        default_batch = st.session_state.latest_batch_id
 
-        st.dataframe(
-            report_df[
-                [
-                    "discom",
-                    "division",
-                    "atc_loss_pct",
-                    "collection_eff_pct",
-                    "risk_score",
-                    "risk_level",
-                    "data_quality_flag"
-                ]
-            ],
-            use_container_width=True,
-            hide_index=True
-        )
+        if default_batch not in batch_options:
+            default_batch = batch_options[0]
 
-        st.markdown("---")
-        st.markdown("### 📝 Record an Inspection")
+        default_index = batch_options.index(default_batch)
 
-        division_list = report_df["division"].dropna().unique().tolist()
-
-        with st.form("inspection_form"):
-
-            division = st.selectbox(
-                "Select Division",
-                division_list
-            )
-
-            remarks = st.text_area(
-                "Inspection Remarks",
-                placeholder="Enter inspection observations..."
-            )
-
-            status = st.selectbox(
-                "Inspection Status",
-                ["Pending", "In Progress", "Completed"]
-            )
-
-            submit = st.form_submit_button("SAVE INSPECTION")
-
-            if submit:
-
-                row = report_df[
-                    report_df["division"] == division
-                ].iloc[0]
-
-                conn = get_connection()
-
-                conn.execute(
-                    """
-                    INSERT INTO inspections
-                    (discom, division, risk_level, remarks, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        row["discom"],
-                        division,
-                        row["risk_level"],
-                        remarks,
-                        status,
-                        datetime.now().isoformat()
-                    )
+        selected_batch = st.selectbox(
+            "Select Uploaded Data Batch",
+            batch_options,
+            index=default_index,
+            format_func=lambda x: (
+                str(
+                    batches.loc[
+                        batches["batch_id"] == x,
+                        "file_name"
+                    ].iloc[0]
                 )
-
-                conn.commit()
-                conn.close()
-
-                st.success("Inspection record saved successfully!")
-
-        st.markdown("---")
-        st.markdown("### Saved Inspection History")
-
-        conn = get_connection()
-
-        history = pd.read_sql_query(
-            "SELECT * FROM inspections ORDER BY id DESC",
-            conn
+                + " | "
+                + str(
+                    batches.loc[
+                        batches["batch_id"] == x,
+                        "uploaded_at"
+                    ].iloc[0]
+                )[:16]
+            )
         )
 
-        conn.close()
+        report_df = get_batch_records(selected_batch)
 
-        if selected_discom != "All" and not history.empty:
+        if selected_discom != "All":
 
-            history = history[
-                history["discom"] == selected_discom
-            ]
+            report_df = report_df[
+                report_df["discom"] == selected_discom
+            ].copy()
 
-        if history.empty:
+        if report_df.empty:
 
-            st.info("No saved inspection records yet.")
+            st.warning(
+                "No uploaded records are available for the selected "
+                "DISCOM in this batch."
+            )
 
         else:
 
+            report_df = report_df.sort_values(
+                "risk_score",
+                ascending=False
+            )
+
+            st.markdown("### Possible Inspection Priority")
+
+            high = (
+                report_df["risk_level"] == "High"
+            ).sum()
+
+            medium = (
+                report_df["risk_level"] == "Medium"
+            ).sum()
+
+            low = (
+                report_df["risk_level"] == "Low"
+            ).sum()
+
+            a, b, c, d = st.columns(4)
+
+            a.metric("Total District Records", len(report_df))
+            b.metric("🔴 High Priority", int(high))
+            c.metric("🟠 Medium Priority", int(medium))
+            d.metric("🟢 Low Priority", int(low))
+
+            st.markdown("### District-wise Inspection Ranking")
+
             st.dataframe(
-                history,
+                report_df[
+                    [
+                        "discom",
+                        "division",
+                        "atc_loss_pct",
+                        "lt_loss_pct",
+                        "collection_eff_pct",
+                        "risk_score",
+                        "risk_level",
+                        "data_quality_flag"
+                    ]
+                ],
                 use_container_width=True,
                 hide_index=True
             )
 
             st.download_button(
-                "⬇ Download Inspection History",
-                history.to_csv(index=False).encode("utf-8"),
-                file_name="inspection_history.csv",
+                "⬇ Download Inspection Priority Report",
+                report_df.to_csv(index=False).encode("utf-8"),
+                file_name="inspection_priority_report.csv",
                 mime="text/csv"
             )
 
+            st.markdown("---")
+
+            st.markdown("### 📝 Record an Inspection")
+
+            division_list = (
+                report_df["division"]
+                .dropna()
+                .unique()
+                .tolist()
+            )
+
+            with st.form("inspection_form"):
+
+                division = st.selectbox(
+                    "Select District / Division",
+                    division_list
+                )
+
+                remarks = st.text_area(
+                    "Inspection Remarks",
+                    placeholder="Enter inspection observations..."
+                )
+
+                status = st.selectbox(
+                    "Inspection Status",
+                    [
+                        "Pending",
+                        "In Progress",
+                        "Completed"
+                    ]
+                )
+
+                submit = st.form_submit_button(
+                    "SAVE INSPECTION"
+                )
+
+                if submit:
+
+                    row = report_df[
+                        report_df["division"] == division
+                    ].iloc[0]
+
+                    conn = get_connection()
+
+                    conn.execute(
+                        """
+                        INSERT INTO inspections
+                        (discom, division, risk_level, remarks,
+                         status, created_at, batch_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            row["discom"],
+                            division,
+                            row["risk_level"],
+                            remarks,
+                            status,
+                            datetime.now().isoformat(),
+                            selected_batch
+                        )
+                    )
+
+                    conn.commit()
+                    conn.close()
+
+                    st.success(
+                        "Inspection record saved successfully!"
+                    )
+
+                    st.rerun()
+
+            st.markdown("---")
+
+            st.markdown("### Saved Inspection History")
+
+            conn = get_connection()
+
+            history = pd.read_sql_query(
+                """
+                SELECT *
+                FROM inspections
+                WHERE batch_id = ?
+                ORDER BY id DESC
+                """,
+                conn,
+                params=(selected_batch,)
+            )
+
+            conn.close()
+
+            if selected_discom != "All" and not history.empty:
+
+                history = history[
+                    history["discom"] == selected_discom
+                ]
+
+            if history.empty:
+
+                st.info(
+                    "No field inspection records have been saved "
+                    "for this uploaded batch yet."
+                )
+
+            else:
+
+                st.dataframe(
+                    history.drop(columns=["batch_id"], errors="ignore"),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.download_button(
+                    "⬇ Download Inspection History",
+                    history.to_csv(index=False).encode("utf-8"),
+                    file_name="inspection_history.csv",
+                    mime="text/csv"
+                )
+
+
 # =====================================================
-# 13. ABOUT
+# 14. ABOUT
 # =====================================================
 
 elif page == "About":
@@ -1185,11 +1644,12 @@ elif page == "About":
     st.markdown("### 🧠 How the Platform Works")
 
     st.markdown("""
-    1. Electricity distribution data is loaded or uploaded.
-    2. The system checks records for unusual patterns.
+    1. An officer uploads electricity distribution data.
+    2. The system validates the uploaded records.
     3. A preliminary rule-based risk score is calculated.
-    4. Areas are ranked for verification.
-    5. Inspection records can be saved and reviewed.
+    4. Districts are ranked according to possible inspection priority.
+    5. Inspection reports are generated from the analysed upload.
+    6. Field inspection records can be saved and reviewed.
     """)
 
     st.markdown("### 🛠 Technology Stack")
@@ -1208,8 +1668,9 @@ elif page == "About":
         "administrative verification."
     )
 
+
 # =====================================================
-# 14. FOOTER
+# 15. FOOTER
 # =====================================================
 
 st.markdown("""
