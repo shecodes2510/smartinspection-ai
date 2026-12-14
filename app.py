@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -280,9 +279,9 @@ def add_ml_anomaly_detection(data):
 
     data["ml_status"] = "Insufficient data"
     data["ml_anomaly_score"] = None
-    data["ml_explanation"] = "Not enough records for ML analysis."
+    data["ml_explanation"] = "Not enough records to generate an explanation."
 
-    # Isolation Forest needs multiple records for comparison.
+    # Isolation Forest needs multiple records.
     if len(data) < 5:
         return data
 
@@ -325,14 +324,9 @@ def add_ml_anomaly_detection(data):
 
         data["ml_anomaly_score"] = scores
 
-        # Build supporting explanations by comparing each record
-        # with the other records in this uploaded batch.
-        medians = features.median()
-        q1 = features.quantile(0.25)
-        q3 = features.quantile(0.75)
-        spreads = q3 - q1
-        standard_deviations = features.std()
-
+        # Explain anomaly flags using unusual feature values within
+        # this same uploaded batch. These are supporting indicators,
+        # not causal explanations of the Isolation Forest model.
         feature_labels = {
             "lt_consumers": "LT consumers",
             "lt_input_mu_est": "LT input units",
@@ -344,62 +338,71 @@ def add_ml_anomaly_detection(data):
 
         explanations = []
 
-        for position, (_, row) in enumerate(features.iterrows()):
-            if predictions[position] != -1:
-                explanations.append(
-                    "No unusual pattern detected by the model."
-                )
+        for row_index in data.index:
+            if data.at[row_index, "ml_status"] != "Anomaly":
+                explanations.append("No ML anomaly flagged.")
                 continue
 
-            differences = []
+            unusual_indicators = []
 
             for col in usable_columns:
-                value = row[col]
-                median = medians[col]
+                value = data.at[row_index, col]
 
-                if pd.isna(value) or pd.isna(median):
+                if pd.isna(value):
                     continue
 
-                scale = spreads[col]
+                series = pd.to_numeric(data[col], errors="coerce").dropna()
 
-                if pd.isna(scale) or scale == 0:
-                    scale = standard_deviations[col]
-
-                if pd.isna(scale) or scale == 0:
+                if len(series) < 4:
                     continue
 
-                deviation = abs(value - median) / scale
+                q1 = series.quantile(0.25)
+                q3 = series.quantile(0.75)
+                median_value = series.median()
+                iqr = q3 - q1
 
-                if deviation >= 1:
-                    direction = "higher" if value > median else "lower"
-                    differences.append((
-                        deviation,
-                        f"{feature_labels[col]} is unusually {direction} "
-                        f"({value:.2f}; upload median {median:.2f})"
-                    ))
+                if iqr == 0:
+                    continue
 
-            differences.sort(key=lambda item: item[0], reverse=True)
+                lower_bound = q1 - 1.5 * iqr
+                upper_bound = q3 + 1.5 * iqr
 
-            if differences:
-                explanation = "; ".join(
-                    item[1] for item in differences[:2]
-                )
+                if value > upper_bound:
+                    direction = "higher"
+                elif value < lower_bound:
+                    direction = "lower"
+                else:
+                    continue
+
+                label = feature_labels.get(col, col.replace("_", " ").title())
+                if col in ["lt_loss_pct", "collection_eff_pct", "atc_loss_pct"]:
+                    detail = (
+                        f"{label} is {direction} than the batch's usual range "
+                        f"({value:.2f}% vs median {median_value:.2f}%)."
+                    )
+                else:
+                    detail = (
+                        f"{label} is {direction} than the batch's usual range "
+                        f"({value:,.2f} vs median {median_value:,.2f})."
+                    )
+
+                unusual_indicators.append(detail)
+
+            if unusual_indicators:
                 explanations.append(
-                    "Notable differences: " + explanation + "."
+                    "Supporting indicators: " + " ".join(unusual_indicators[:2])
                 )
             else:
                 explanations.append(
-                    "An unusual combination of indicators was detected. "
-                    "No single indicator explains the anomaly."
+                    "An unusual combination of indicators was detected; "
+                    "no single feature stood out using the batch comparison."
                 )
 
         data["ml_explanation"] = explanations
 
     except Exception:
         data["ml_status"] = "ML unavailable"
-        data["ml_explanation"] = (
-            "ML analysis could not be completed."
-        )
+        data["ml_explanation"] = "An explanation could not be generated."
 
     return data
 
@@ -508,3 +511,1228 @@ def get_batch_records(batch_id):
 
 
 df = load_dashboard_data()
+
+
+# =====================================================
+# 10. DARK PREMIUM DESIGN
+# =====================================================
+
+st.markdown("""
+<style>
+.stApp {
+    background:
+        radial-gradient(circle at 85% 5%, #12335b 0%, transparent 30%),
+        linear-gradient(135deg, #071321, #0b1b2e 60%, #081525);
+    color: #e7f0ff;
+}
+
+header[data-testid="stHeader"] {
+    background: transparent;
+}
+
+.block-container {
+    padding-top: 1.4rem;
+    padding-bottom: 3rem;
+    max-width: 1450px;
+}
+
+h1, h2, h3, h4 {
+    color: #f0f6ff !important;
+}
+
+p, label, span {
+    color: #c3d2e5;
+}
+
+[data-testid="stMetric"] {
+    background: linear-gradient(145deg, #142b45, #102238);
+    border: 1px solid #244363;
+    border-radius: 15px;
+    padding: 19px;
+    box-shadow: 0 8px 25px #00000035;
+}
+
+[data-testid="stMetricLabel"] {
+    color: #9bb8d6 !important;
+}
+
+[data-testid="stMetricValue"] {
+    color: #50d8ef !important;
+}
+
+[data-testid="stDataFrame"] {
+    border: 1px solid #254361;
+    border-radius: 12px;
+}
+
+.stButton > button {
+    background: linear-gradient(100deg, #087fba, #16b7cb);
+    color: white;
+    border: 1px solid #2cabc9;
+    border-radius: 9px;
+    font-weight: 650;
+    transition: all 0.25s ease;
+}
+
+.stButton > button:hover {
+    background: linear-gradient(100deg, #12a4dc, #29d3d9);
+    color: #061526;
+    transform: translateY(-2px);
+    box-shadow: 0 7px 22px #00bce955;
+}
+
+div[data-baseweb="select"] > div,
+div[data-baseweb="input"] > div,
+div[data-baseweb="textarea"] > div {
+    background: #142b45;
+    border-color: #31516f;
+    color: white;
+}
+
+div[data-baseweb="select"] * {
+    color: white;
+}
+
+.stTextArea textarea {
+    background: #142b45;
+    color: white;
+}
+
+.stFileUploader {
+    background: #10243a;
+    border: 1px dashed #2b719b;
+    padding: 15px;
+    border-radius: 12px;
+}
+
+hr {
+    border-color: #25415d;
+}
+
+.hero {
+    background:
+        radial-gradient(circle at 80% 30%, #167bb0 0%, transparent 35%),
+        linear-gradient(115deg, #07182b, #103a62 60%, #075b79);
+    border: 1px solid #28749a;
+    border-radius: 22px;
+    padding: 48px 40px;
+    margin: 20px 0 30px 0;
+    box-shadow: 0 15px 45px #00000055;
+    animation: slideUp 0.8s ease;
+}
+
+.hero h1 {
+    font-size: clamp(32px, 5vw, 54px);
+    line-height: 1.15;
+    color: white !important;
+}
+
+.hero p {
+    max-width: 700px;
+    color: #d3e8fa;
+    font-size: 17px;
+    line-height: 1.7;
+}
+
+.eyebrow {
+    color: #54e4ed;
+    letter-spacing: 3px;
+    font-weight: 700;
+    font-size: 12px;
+}
+
+.section-heading {
+    color: #f0f6ff;
+    font-size: 25px;
+    font-weight: 750;
+    margin: 22px 0 8px 0;
+}
+
+.section-caption {
+    color: #8ea8c4;
+    margin-bottom: 18px;
+}
+
+.discom-card {
+    background: linear-gradient(145deg, #142c46, #0c1d31);
+    border: 1px solid #294967;
+    border-radius: 16px;
+    padding: 23px;
+    min-height: 150px;
+    margin-bottom: 12px;
+    transition: all 0.3s ease;
+    box-shadow: 0 8px 22px #00000035;
+    animation: slideUp 0.65s ease both;
+}
+
+.discom-card:hover {
+    transform: translateY(-7px);
+    border-color: #35c7e5;
+    box-shadow: 0 12px 32px #00a9d933;
+}
+
+.discom-card h3 {
+    color: #ffffff !important;
+    font-size: 24px;
+    margin: 5px 0;
+}
+
+.discom-card p {
+    color: #9bb8d6;
+    margin-bottom: 0;
+}
+
+.card-label {
+    color: #40d4e9;
+    font-size: 11px;
+    letter-spacing: 2px;
+    font-weight: 750;
+}
+
+.feature-card {
+    background: #112740;
+    border: 1px solid #254461;
+    border-radius: 14px;
+    padding: 20px;
+    min-height: 140px;
+}
+
+.feature-card h3 {
+    color: #57d9ec !important;
+}
+
+.footer {
+    border-top: 1px solid #25415d;
+    margin-top: 45px;
+    padding-top: 18px;
+    text-align: center;
+    color: #7994b1;
+    font-size: 12px;
+}
+
+@keyframes slideUp {
+    from {
+        opacity: 0;
+        transform: translateY(24px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# =====================================================
+# 11. TOP NAVIGATION
+# =====================================================
+
+st.markdown("""
+<div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
+    <div style="font-size:32px;">⚡</div>
+    <div>
+        <div style="font-size:25px;font-weight:850;color:#ffffff;">
+            SMART<span style="color:#35d4e8;">INSPECTION</span> AI
+        </div>
+        <div style="font-size:10px;letter-spacing:3px;color:#8faecc;">
+            ELECTRICITY DISTRIBUTION INTELLIGENCE
+        </div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+pages = [
+    "Home", "Dashboard", "Area Analysis",
+    "Upload Data", "Inspection Reports", "About"
+]
+
+nav_columns = st.columns(6)
+
+for i, page_name in enumerate(pages):
+    with nav_columns[i]:
+        st.button(
+            page_name,
+            key=f"navigation_{page_name}",
+            use_container_width=True,
+            type=(
+                "primary"
+                if st.session_state.active_page == page_name
+                else "secondary"
+            ),
+            on_click=go_to_page,
+            args=(page_name,)
+        )
+
+st.markdown("---")
+
+
+# =====================================================
+# 12. DISCOM FILTER
+# =====================================================
+
+filter_col, status_col = st.columns([3, 2])
+
+with filter_col:
+    st.markdown(
+        "<span style='color:#55d9e9;font-weight:700;'>"
+        "⚡ SELECT DISTRIBUTION NETWORK</span>",
+        unsafe_allow_html=True
+    )
+
+    discom_options = ["All"] + list(DISCOMS.keys())
+
+    selected_discom = st.selectbox(
+        "Distribution Company",
+        discom_options,
+        index=discom_options.index(st.session_state.active_discom),
+        key="discom_filter"
+    )
+
+    st.session_state.active_discom = selected_discom
+
+with status_col:
+    st.markdown(
+        "<div style='text-align:right;padding-top:25px;"
+        "color:#8ea8c4;font-size:13px;'>"
+        "ODISHA • HACKATHON PROTOTYPE</div>",
+        unsafe_allow_html=True
+    )
+
+if selected_discom == "All":
+    filtered_df = df.copy()
+else:
+    filtered_df = df[df["discom"] == selected_discom].copy()
+
+page = st.session_state.active_page
+
+
+# =====================================================
+# 13. HOME PAGE
+# =====================================================
+
+if page == "Home":
+
+    st.markdown("""
+    <div class="hero">
+        <div class="eyebrow">ODISHA ELECTRICITY DISTRIBUTION</div>
+        <h1>Powering a Smarter<br>and More Transparent Odisha.</h1>
+        <p>
+        An intelligent electricity distribution monitoring platform
+        designed to identify unusual patterns, assess potential loss
+        risks and support smarter inspection planning.
+        </p>
+        <p style="color:#55dce9;font-weight:750;letter-spacing:2px;">
+        MONITOR &nbsp; • &nbsp; ANALYSE &nbsp; • &nbsp; ACT
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown(
+        '<div class="section-heading">Explore Distribution Networks</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        '<div class="section-caption">'
+        'Choose an electricity distribution company to explore its analytics.'
+        '</div>',
+        unsafe_allow_html=True
+    )
+
+    cards = [
+        ("TPCODL", "CENTRAL ODISHA", "Central distribution network", "⚡"),
+        ("TPNODL", "NORTH ODISHA", "Northern distribution network", "🔌"),
+        ("TPWODL", "WESTERN ODISHA", "Western distribution network", "🏭"),
+        ("TPSODL", "SOUTHERN ODISHA", "Southern distribution network", "🌐")
+    ]
+
+    for start in [0, 2]:
+        cols = st.columns(2)
+
+        for j in range(2):
+            code, region, description, symbol = cards[start + j]
+
+            with cols[j]:
+                st.markdown(f"""
+                <div class="discom-card">
+                    <div class="card-label">{region}</div>
+                    <h3>{symbol} {code}</h3>
+                    <p>{description}</p>
+                </div>
+                """, unsafe_allow_html=True)
+
+                st.button(
+                    f"EXPLORE {code} →",
+                    key=f"explore_{code}",
+                    use_container_width=True,
+                    on_click=select_discom,
+                    args=(code,)
+                )
+
+    st.markdown("---")
+
+    st.markdown(
+        '<div class="section-heading">Intelligent Platform Capabilities</div>',
+        unsafe_allow_html=True
+    )
+
+    f1, f2, f3 = st.columns(3)
+
+    with f1:
+        st.markdown("""
+        <div class="feature-card">
+            <h3>📊 Smart Analytics</h3>
+            <p>Monitor electricity supply, billing and loss indicators.</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with f2:
+        st.markdown("""
+        <div class="feature-card">
+            <h3>🔍 AI Anomaly Detection</h3>
+            <p>Use machine learning to identify unusual data patterns.</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with f3:
+        st.markdown("""
+        <div class="feature-card">
+            <h3>📋 Inspection Support</h3>
+            <p>Generate inspection priorities from officer-uploaded data.</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+    st.info(
+        "Inspection reports are generated only from analysed officer uploads. "
+        "Sample demonstration data is not used for inspection reports."
+    )
+
+
+# =====================================================
+# 14. DASHBOARD
+# =====================================================
+
+elif page == "Dashboard":
+
+    st.markdown("## 📊 Smart Monitoring Dashboard")
+    st.caption(f"Network: {selected_discom}")
+
+    if filtered_df.empty:
+        st.warning("No records are available for this selection.")
+
+    else:
+        supply = filtered_df["lt_input_mu_est"].sum()
+        sold = filtered_df["lt_sold_mu"].sum()
+        difference = supply - sold
+        avg_loss = filtered_df["atc_loss_pct"].mean()
+
+        high_risk = (filtered_df["risk_level"] == "High").sum()
+
+        a, b, c, d = st.columns(4)
+
+        a.metric("⚡ Total Input", f"{supply:,.2f} MU")
+        b.metric("📦 Total Sold", f"{sold:,.2f} MU")
+        c.metric("📉 Input - Sold", f"{difference:,.2f} MU")
+        d.metric(
+            "📊 Average AT&C Loss",
+            f"{avg_loss:.2f}%" if pd.notna(avg_loss) else "N/A"
+        )
+
+        e, f, g = st.columns(3)
+
+        e.metric("🏢 Divisions", filtered_df["division"].nunique())
+        f.metric("🔴 High Risk Records", int(high_risk))
+        g.metric("📁 Total Records", len(filtered_df))
+
+        # ML metrics are calculated from the latest successful upload only.
+        latest_id = st.session_state.latest_batch_id
+
+        if latest_id:
+            ml_dashboard = get_batch_records(latest_id)
+
+            if selected_discom != "All":
+                ml_dashboard = ml_dashboard[
+                    ml_dashboard["discom"] == selected_discom
+                ]
+
+            if not ml_dashboard.empty:
+                anomaly_count = (
+                    ml_dashboard["ml_status"] == "Anomaly"
+                ).sum()
+
+                normal_count = (
+                    ml_dashboard["ml_status"] == "Normal"
+                ).sum()
+
+                st.markdown("### 🤖 ML Anomaly Detection")
+
+                m1, m2, m3 = st.columns(3)
+
+                m1.metric("🚩 ML Anomalies", int(anomaly_count))
+                m2.metric("✅ Normal Records", int(normal_count))
+                m3.metric(
+                    "📁 Analysed Upload Records",
+                    len(ml_dashboard)
+                )
+
+                st.caption(
+                    "ML indicators are based on the latest successful "
+                    "officer upload, not the sample dashboard dataset."
+                )
+
+        st.markdown("---")
+
+        left, right = st.columns(2)
+
+        with left:
+            st.markdown("### Supply vs Billed Units")
+
+            chart_data = filtered_df.groupby(
+                "division", as_index=False
+            )[["lt_input_mu_est", "lt_sold_mu"]].sum()
+
+            chart_data = chart_data.melt(
+                id_vars="division",
+                var_name="Type",
+                value_name="Units (MU)"
+            )
+
+            fig = px.bar(
+                chart_data,
+                x="division",
+                y="Units (MU)",
+                color="Type",
+                barmode="group",
+                color_discrete_sequence=["#17bce0", "#31cda4"]
+            )
+
+            fig.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+                margin=dict(l=10, r=10, t=25, b=10)
+            )
+
+            st.plotly_chart(fig, use_container_width=True)
+
+        with right:
+            st.markdown("### Risk Distribution")
+
+            risk_counts = (
+                filtered_df["risk_level"]
+                .value_counts()
+                .reindex(["High", "Medium", "Low"], fill_value=0)
+                .rename_axis("Risk Level")
+                .reset_index(name="Records")
+            )
+
+            fig = px.pie(
+                risk_counts,
+                names="Risk Level",
+                values="Records",
+                hole=0.6,
+                color="Risk Level",
+                color_discrete_map={
+                    "High": "#f05267",
+                    "Medium": "#f4ad46",
+                    "Low": "#26c99a"
+                }
+            )
+
+            fig.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)"
+            )
+
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.markdown("### Division Risk Ranking")
+
+        ranking = filtered_df.sort_values(
+            "risk_score", ascending=False
+        )
+
+        st.dataframe(
+            ranking[[
+                "discom", "division", "atc_loss_pct",
+                "risk_score", "risk_level", "data_quality_flag"
+            ]],
+            use_container_width=True,
+            hide_index=True
+        )
+
+
+# =====================================================
+# 15. AREA ANALYSIS
+# =====================================================
+
+elif page == "Area Analysis":
+
+    st.markdown("## 🔎 Area-wise Electricity Analysis")
+
+    if filtered_df.empty:
+        st.warning("No records are available.")
+
+    else:
+        years = sorted(
+            filtered_df["financial_year"].dropna().unique().tolist()
+        )
+
+        selected_year = st.selectbox(
+            "Select Financial Year",
+            ["All"] + years
+        )
+
+        analysis = filtered_df.copy()
+
+        if selected_year != "All":
+            analysis = analysis[
+                analysis["financial_year"] == selected_year
+            ]
+
+        left, right = st.columns(2)
+
+        with left:
+            st.markdown("### AT&C Loss by Division")
+
+            fig = px.bar(
+                analysis.sort_values("atc_loss_pct", ascending=False),
+                x="division",
+                y="atc_loss_pct",
+                color="risk_level",
+                color_discrete_map={
+                    "High": "#f05267",
+                    "Medium": "#f4ad46",
+                    "Low": "#26c99a"
+                }
+            )
+
+            fig.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)"
+            )
+
+            st.plotly_chart(fig, use_container_width=True)
+
+        with right:
+            st.markdown("### Collection Efficiency")
+
+            fig = px.bar(
+                analysis,
+                x="division",
+                y="collection_eff_pct",
+                color="collection_eff_pct",
+                color_continuous_scale="Teal"
+            )
+
+            fig.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)"
+            )
+
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.markdown("### Detailed Division Records")
+
+        st.dataframe(
+            analysis,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.download_button(
+            "⬇ Download Analysis CSV",
+            analysis.to_csv(index=False).encode("utf-8"),
+            file_name="area_analysis.csv",
+            mime="text/csv"
+        )
+
+
+# =====================================================
+# 16. UPLOAD DATA
+# =====================================================
+
+elif page == "Upload Data":
+
+    st.markdown("## 📤 Upload Electricity Data")
+
+    st.write(
+        "Upload electricity distribution records for one district, "
+        "multiple districts or all districts."
+    )
+
+    st.info(
+        "Required columns: financial_year, discom, division "
+        "(or district), lt_consumers, lt_input_mu_est, lt_sold_mu, "
+        "lt_loss_pct, collection_eff_pct and atc_loss_pct."
+    )
+
+    st.markdown("### Step 1: Select CSV File")
+
+    uploaded_file = st.file_uploader(
+        "Choose your CSV file",
+        type=["csv"],
+        key="officer_csv_upload"
+    )
+
+    current_file_signature = None
+
+    if uploaded_file is not None:
+        try:
+            file_bytes = uploaded_file.getvalue()
+
+            current_file_signature = hashlib.sha256(
+                file_bytes
+            ).hexdigest()
+
+            try:
+                raw_upload_df = pd.read_csv(
+                    io.BytesIO(file_bytes),
+                    encoding="utf-8-sig"
+                )
+            except UnicodeDecodeError:
+                raw_upload_df = pd.read_csv(
+                    io.BytesIO(file_bytes),
+                    encoding="cp1252"
+                )
+
+            original_columns = [
+                str(c).strip().lower()
+                for c in raw_upload_df.columns
+            ]
+
+            if (
+                "district" in original_columns
+                and "division" not in original_columns
+            ):
+                original_columns.append("division")
+
+            upload_df = prepare_data(raw_upload_df)
+
+            missing = [
+                col for col in REQUIRED_COLUMNS
+                if col not in original_columns
+            ]
+
+            if missing:
+                st.error(
+                    "Missing required columns: " + ", ".join(missing)
+                )
+
+            elif upload_df.empty:
+                st.error("The CSV file contains no records.")
+
+            else:
+                st.markdown("### Step 2: Preview Uploaded Data")
+
+                st.write(f"**Total records found:** {len(upload_df)}")
+
+                st.write(
+                    "**Districts / divisions found:** "
+                    + str(upload_df["division"].nunique())
+                )
+
+                st.dataframe(
+                    upload_df.head(10),
+                    use_container_width=True
+                )
+
+                st.markdown("### Step 3: Validate and Analyse")
+
+                st.caption(
+                    "The system validates the data, calculates "
+                    "rule-based risk scores and runs ML anomaly detection."
+                )
+
+                if st.button(
+                    "⚡ ANALYSE DATA & GENERATE PRIORITY",
+                    type="primary",
+                    use_container_width=True
+                ):
+                    invalid_discoms = upload_df[
+                        ~upload_df["discom"].isin(DISCOMS.keys())
+                    ]
+
+                    invalid_numbers = upload_df[
+                        NUMERIC_COLUMNS
+                    ].isna().any(axis=1)
+
+                    invalid_divisions = (
+                        upload_df["division"].isna()
+                        | upload_df["division"].astype(str).str.strip().eq("")
+                        | upload_df["division"].astype(str).str.strip().eq("Unknown")
+                    )
+
+                    if not invalid_discoms.empty:
+                        st.error(
+                            "Invalid DISCOM names. Use TPCODL, "
+                            "TPNODL, TPWODL or TPSODL."
+                        )
+
+                    elif invalid_numbers.any():
+                        st.error(
+                            "Some required numeric fields are missing "
+                            "or invalid. Please correct your CSV."
+                        )
+
+                    elif invalid_divisions.any():
+                        st.error(
+                            "Some district/division names are missing. "
+                            "Please correct your CSV."
+                        )
+
+                    elif upload_df.empty:
+                        st.error("No records found.")
+
+                    else:
+                        # Run ML and rule-based analysis before saving.
+                        analysed_upload = analyse_batch(upload_df)
+
+                        batch_id = str(uuid.uuid4())
+                        uploaded_at = datetime.now().isoformat()
+
+                        analysed_upload["uploaded_at"] = uploaded_at
+                        analysed_upload["batch_id"] = batch_id
+
+                        analysed_upload["data_check"] = (
+                            analysed_upload["data_check"].fillna("")
+                        )
+
+                        conn = get_connection()
+
+                        try:
+                            conn.execute(
+                                """
+                                INSERT INTO upload_batches
+                                (batch_id, file_name, record_count,
+                                 uploaded_at, status)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    batch_id,
+                                    uploaded_file.name,
+                                    len(analysed_upload),
+                                    uploaded_at,
+                                    "Analysed"
+                                )
+                            )
+
+                            save_columns = REQUIRED_COLUMNS + [
+                                "data_check", "uploaded_at", "batch_id"
+                            ]
+
+                            analysed_upload[save_columns].to_sql(
+                                "uploaded_records",
+                                conn,
+                                if_exists="append",
+                                index=False
+                            )
+
+                            conn.commit()
+
+                            st.session_state.latest_batch_id = batch_id
+
+                            st.session_state.latest_batch_file_signature = (
+                                current_file_signature
+                            )
+
+                            st.success(
+                                f"Successfully analysed "
+                                f"{len(analysed_upload)} records!"
+                            )
+
+                            st.info(
+                                "Isolation Forest ML analysis has been "
+                                "run on this uploaded batch."
+                            )
+
+                            st.rerun()
+
+                        except Exception as error:
+                            conn.rollback()
+                            st.error(
+                                f"Could not save uploaded data: {error}"
+                            )
+
+                        finally:
+                            conn.close()
+
+        except Exception as error:
+            st.error(f"Could not process the CSV file: {error}")
+
+    # Show results only when the selected file was analysed.
+    latest_id = st.session_state.latest_batch_id
+    latest_signature = st.session_state.latest_batch_file_signature
+
+    show_latest_priority = (
+        uploaded_file is not None
+        and current_file_signature is not None
+        and latest_id is not None
+        and latest_signature == current_file_signature
+    )
+
+    if show_latest_priority:
+
+        latest_records = get_batch_records(latest_id)
+
+        if not latest_records.empty:
+
+            st.markdown("---")
+            st.markdown("## 🎯 Possible Inspection Priority")
+
+            st.success(
+                "Analysis completed for the currently selected upload."
+            )
+
+            latest_records = latest_records.sort_values(
+                "risk_score", ascending=False
+            )
+
+            high = (latest_records["risk_level"] == "High").sum()
+            medium = (latest_records["risk_level"] == "Medium").sum()
+            low = (latest_records["risk_level"] == "Low").sum()
+            anomalies = (
+                latest_records["ml_status"] == "Anomaly"
+            ).sum()
+
+            a, b, c, d = st.columns(4)
+
+            a.metric("🔴 High Priority", int(high))
+            b.metric("🟠 Medium Priority", int(medium))
+            c.metric("🟢 Low Priority", int(low))
+            d.metric("🤖 ML Anomalies", int(anomalies))
+
+            st.markdown("### District-wise Priority Ranking")
+
+            st.dataframe(
+                latest_records[[
+                    "discom", "division", "atc_loss_pct",
+                    "lt_loss_pct", "collection_eff_pct",
+                    "risk_score", "risk_level",
+                    "ml_status", "ml_anomaly_score",
+                    "ml_explanation", "data_quality_flag"
+                ]],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.info(
+                "An ML anomaly indicates an unusual pattern, not "
+                "confirmed electricity theft. All flags require "
+                "technical and administrative verification."
+            )
+            st.caption(
+                "Explainable AI notes compare flagged indicators with "
+                "the distribution of values in this same uploaded batch. "
+                "They are supporting clues, not proof of a cause."
+            )
+
+            st.download_button(
+                "⬇ Download ML Inspection Analysis",
+                latest_records.to_csv(index=False).encode("utf-8"),
+                file_name="smartinspection_ml_analysis.csv",
+                mime="text/csv"
+            )
+
+    elif uploaded_file is not None:
+        st.info(
+            "This file has not been analysed yet. Click "
+            "'Analyse Data & Generate Priority' to generate its results. "
+            "Previous upload results are hidden."
+        )
+
+
+# =====================================================
+# 17. INSPECTION REPORTS
+# =====================================================
+
+elif page == "Inspection Reports":
+
+    st.markdown("## 📋 Inspection Management")
+
+    st.write(
+        "Reports are generated only from officer-uploaded "
+        "and analysed data."
+    )
+
+    batches = get_batches()
+
+    if batches.empty:
+        st.warning(
+            "No inspection reports are available yet. "
+            "Upload and analyse a CSV file first."
+        )
+
+        st.markdown("""
+        <div class="feature-card">
+            <h3>📤 Waiting for Officer Data</h3>
+            <p>
+                Once an officer uploads and analyses electricity data,
+                the possible inspection priority and ML results
+                will appear here.
+            </p>
+        </div>
+        """, unsafe_allow_html=True)
+
+    else:
+        batch_options = batches["batch_id"].tolist()
+        default_batch = st.session_state.latest_batch_id
+
+        if default_batch not in batch_options:
+            default_batch = batch_options[0]
+
+        default_index = batch_options.index(default_batch)
+
+        selected_batch = st.selectbox(
+            "Select Uploaded Data Batch",
+            batch_options,
+            index=default_index,
+            format_func=lambda x: (
+                str(
+                    batches.loc[
+                        batches["batch_id"] == x, "file_name"
+                    ].iloc[0]
+                )
+                + " | "
+                + str(
+                    batches.loc[
+                        batches["batch_id"] == x, "uploaded_at"
+                    ].iloc[0]
+                )[:16]
+            )
+        )
+
+        report_df = get_batch_records(selected_batch)
+
+        if selected_discom != "All":
+            report_df = report_df[
+                report_df["discom"] == selected_discom
+            ].copy()
+
+        if report_df.empty:
+            st.warning(
+                "No uploaded records are available for this DISCOM "
+                "in this batch."
+            )
+
+        else:
+            report_df = report_df.sort_values(
+                "risk_score", ascending=False
+            )
+
+            st.markdown("### Possible Inspection Priority")
+
+            high = (report_df["risk_level"] == "High").sum()
+            medium = (report_df["risk_level"] == "Medium").sum()
+            low = (report_df["risk_level"] == "Low").sum()
+            anomalies = (
+                report_df["ml_status"] == "Anomaly"
+            ).sum()
+
+            a, b, c, d, e = st.columns(5)
+
+            a.metric("Total Records", len(report_df))
+            b.metric("🔴 High Priority", int(high))
+            c.metric("🟠 Medium Priority", int(medium))
+            d.metric("🟢 Low Priority", int(low))
+            e.metric("🤖 ML Anomalies", int(anomalies))
+
+            st.markdown("### District-wise Inspection Ranking")
+
+            st.dataframe(
+                report_df[[
+                    "discom", "division", "atc_loss_pct",
+                    "lt_loss_pct", "collection_eff_pct",
+                    "risk_score", "risk_level",
+                    "ml_status", "ml_anomaly_score",
+                    "ml_explanation", "data_quality_flag"
+                ]],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.download_button(
+                "⬇ Download Inspection Priority Report",
+                report_df.to_csv(index=False).encode("utf-8"),
+                file_name="inspection_priority_report.csv",
+                mime="text/csv"
+            )
+
+            st.markdown("---")
+
+            st.markdown("### 📝 Record an Inspection")
+
+            division_list = (
+                report_df["division"].dropna().unique().tolist()
+            )
+
+            with st.form("inspection_form"):
+
+                division = st.selectbox(
+                    "Select District / Division",
+                    division_list
+                )
+
+                remarks = st.text_area(
+                    "Inspection Remarks",
+                    placeholder="Enter inspection observations..."
+                )
+
+                status = st.selectbox(
+                    "Inspection Status",
+                    ["Pending", "In Progress", "Completed"]
+                )
+
+                submit = st.form_submit_button("SAVE INSPECTION")
+
+                if submit:
+                    row = report_df[
+                        report_df["division"] == division
+                    ].iloc[0]
+
+                    conn = get_connection()
+
+                    conn.execute(
+                        """
+                        INSERT INTO inspections
+                        (discom, division, risk_level, remarks,
+                         status, created_at, batch_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            row["discom"],
+                            division,
+                            row["risk_level"],
+                            remarks,
+                            status,
+                            datetime.now().isoformat(),
+                            selected_batch
+                        )
+                    )
+
+                    conn.commit()
+                    conn.close()
+
+                    st.success("Inspection record saved successfully!")
+                    st.rerun()
+
+            st.markdown("---")
+            st.markdown("### Saved Inspection History")
+
+            conn = get_connection()
+
+            history = pd.read_sql_query(
+                """
+                SELECT *
+                FROM inspections
+                WHERE batch_id = ?
+                ORDER BY id DESC
+                """,
+                conn,
+                params=(selected_batch,)
+            )
+
+            conn.close()
+
+            if selected_discom != "All" and not history.empty:
+                history = history[
+                    history["discom"] == selected_discom
+                ]
+
+            if history.empty:
+                st.info(
+                    "No field inspection records have been saved "
+                    "for this uploaded batch yet."
+                )
+
+            else:
+                st.dataframe(
+                    history.drop(
+                        columns=["batch_id"], errors="ignore"
+                    ),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.download_button(
+                    "⬇ Download Inspection History",
+                    history.to_csv(index=False).encode("utf-8"),
+                    file_name="inspection_history.csv",
+                    mime="text/csv"
+                )
+
+
+# =====================================================
+# 18. ABOUT
+# =====================================================
+
+elif page == "About":
+
+    st.markdown("## About SmartInspection AI")
+
+    st.markdown("""
+    <div class="hero">
+        <div class="eyebrow">OUR MISSION</div>
+        <h1>Smarter Monitoring.<br>Better Accountability.</h1>
+        <p>
+        SmartInspection AI is a decision-support prototype
+        designed to analyse electricity distribution indicators
+        and help prioritise areas for further verification.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("### 🧠 How the Platform Works")
+
+    st.markdown("""
+    1. An officer uploads electricity distribution data.
+    2. The system validates the uploaded records.
+    3. Rule-based preliminary risk scores are calculated.
+    4. Isolation Forest identifies unusual patterns in the upload.
+    5. Explainable AI compares flagged indicators with the same batch
+       and provides supporting reasons for review.
+    6. Districts are ranked for possible inspection.
+    7. Reports and field inspection records can be saved and reviewed.
+    """)
+
+    st.markdown("### 🛠 Technology Stack")
+
+    st.markdown("""
+    - Python
+    - Streamlit
+    - Pandas
+    - Plotly
+    - SQLite
+    - Scikit-learn
+    - Isolation Forest
+    """)
+
+    st.info(
+        "Explainable AI notes highlight indicators that differ from "
+        "the uploaded batch's usual range. They do not reveal a proven "
+        "cause or provide exact feature attribution."
+    )
+
+    st.warning(
+        "An anomaly is not proof of electricity theft. "
+        "ML outputs are experimental and require further "
+        "technical and administrative verification."
+    )
+
+
+# =====================================================
+# 19. FOOTER
+# =====================================================
+
+st.markdown("""
+<div class="footer">
+    ⚡ SMARTINSPECTION AI &nbsp; | &nbsp;
+    ODISHA ELECTRICITY DISTRIBUTION &nbsp; | &nbsp;
+    HACKATHON PROTOTYPE
+    <br><br>
+    Monitor • Analyse • Act
+</div>
+""", unsafe_allow_html=True)
